@@ -1012,7 +1012,7 @@ index 0000000..10b7da3
 +}
 diff --git a/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/settings/SettingRows.kt b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/settings/SettingRows.kt
 new file mode 100644
-index 0000000..d0d23b8
+index 0000000..fa52d90
 --- /dev/null
 +++ b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/settings/SettingRows.kt
 @@ -0,0 +1,769 @@
@@ -1084,7 +1084,7 @@ index 0000000..d0d23b8
 +    val font = net.minecraft.client.Minecraft.getInstance().font
 +    val color = if (dimmed) ClickGuiPalette.TEXT_DIMMED else ClickGuiPalette.TEXT
 +    // 【翻译】显示名用翻译名
-+    val display = net.ccbluex.liquidbounce.features.module.modules.misc.ModuleTranslation.t(text)
++    val display = text
 +    GuiRender2D.renderMarqueeText(gfx, font, display, x, y + 4, maxWidth, y, 17, color)
 +}
 +
@@ -1746,7 +1746,7 @@ index 0000000..d0d23b8
 +            val indicator = if (isActive) "●" else "○"
 +            val display = "$indicator ${mode.name}"
 +            // 【翻译】模式名翻译
-+            val translated = net.ccbluex.liquidbounce.features.module.modules.misc.ModuleTranslation.t(mode.name)
++            val translated = mode.name
 +            gfx.text(font, "$indicator $translated", left + 8, modeY + 4, color, false)
 +            modeY += 17
 +        }
@@ -1787,7 +1787,7 @@ index 0000000..d0d23b8
 +}
 diff --git a/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/widget/NativeModuleRow.kt b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/widget/NativeModuleRow.kt
 new file mode 100644
-index 0000000..9644914
+index 0000000..2780f59
 --- /dev/null
 +++ b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/widget/NativeModuleRow.kt
 @@ -0,0 +1,264 @@
@@ -1932,7 +1932,7 @@ index 0000000..9644914
 +        val textX = x + 12
 +        val textY = y + (ROW_HEIGHT - font.lineHeight) / 2
 +        // 【翻译】显示名用翻译名 (module.name 仍是原英文, 用于配置/命令/布局存储)
-+        val displayName = net.ccbluex.liquidbounce.features.module.modules.misc.ModuleTranslation.t(module.name)
++        val displayName = module.name
 +        val textW = font.width(displayName)
 +
 +        if (textW <= maxNameWidth) {
@@ -2058,7 +2058,7 @@ index 0000000..9644914
 \ No newline at end of file
 diff --git a/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/widget/NativePanel.kt b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/widget/NativePanel.kt
 new file mode 100644
-index 0000000..6a712b9
+index 0000000..1d54a89
 --- /dev/null
 +++ b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/widget/NativePanel.kt
 @@ -0,0 +1,426 @@
@@ -2236,7 +2236,7 @@ index 0000000..6a712b9
 +        }
 +        val font = Minecraft.getInstance().font
 +        // 【翻译】分类标题显示用翻译名 (icon查找仍用英文原tag)
-+        val displayTag = net.ccbluex.liquidbounce.features.module.modules.misc.ModuleTranslation.t(category.tag)
++        val displayTag = category.tag
 +        gfx.text(font, displayTag, textX, y + (HEADER_HEIGHT - font.lineHeight) / 2, ClickGuiPalette.TEXT, false)
 +
 +        val chevronCx = x + WIDTH - 18
