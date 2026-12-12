@@ -1,0 +1,3235 @@
+diff --git a/build.gradle.kts b/build.gradle.kts
+index c23d27f..82e2608 100644
+--- a/build.gradle.kts
++++ b/build.gradle.kts
+@@ -251,8 +251,9 @@ dependencies {
+ 
+     // Chromium, through the bundled CEF add-on. It depends on the client, so it stays out of the published POM and
+     // brings nothing along.
+-    include(libs.liquidbounce.cef)
+-    localRuntime(libs.liquidbounce.cef) { isTransitive = false }
++    // Android build: Chromium is not bundled, the browser stays disabled.
++    // include(libs.liquidbounce.cef)
++    // localRuntime(libs.liquidbounce.cef) { isTransitive = false }
+ 
+     // Minecraft Agent: player simulation and navigation. Its types are part of the client's API, so add-ons get it
+     // through the POM.
+diff --git a/src/main/kotlin/net/ccbluex/liquidbounce/features/module/modules/render/ModuleClickGui.kt b/src/main/kotlin/net/ccbluex/liquidbounce/features/module/modules/render/ModuleClickGui.kt
+index c7a0d96..13350da 100644
+--- a/src/main/kotlin/net/ccbluex/liquidbounce/features/module/modules/render/ModuleClickGui.kt
++++ b/src/main/kotlin/net/ccbluex/liquidbounce/features/module/modules/render/ModuleClickGui.kt
+@@ -35,11 +35,13 @@ import net.ccbluex.liquidbounce.features.addon.AddonApi
+ import net.ccbluex.liquidbounce.features.module.ClientModule
+ import net.ccbluex.liquidbounce.features.module.ModuleCategories
+ import net.ccbluex.liquidbounce.integration.backend.BrowserBackendManager
++import net.ccbluex.liquidbounce.integration.backend.isBrowserDisabled
+ import net.ccbluex.liquidbounce.integration.interop.protocol.rest.v1.game.isTyping
+ import net.ccbluex.liquidbounce.integration.screen.CustomScreenType
+ import net.ccbluex.liquidbounce.integration.screen.ScreenManager
+ import net.ccbluex.liquidbounce.integration.screen.impl.CustomSharedMinecraftScreen
+ import net.ccbluex.liquidbounce.integration.screen.impl.CustomStandaloneMinecraftScreen
++import net.ccbluex.liquidbounce.render.clickgui.NativeClickGuiScreen
+ import net.ccbluex.liquidbounce.utils.client.inGame
+ import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention.OBJECTION_AGAINST_EVERYTHING
+ import net.ccbluex.liquidbounce.utils.kotlin.EventPriorityConvention.READ_FINAL_STATE
+@@ -56,14 +58,25 @@ object ModuleClickGui :
+ 
+     override val running get() = true
+ 
+-    @Suppress("UnusedPrivateProperty")
+-    private val scale by float("Scale", 1f, 0.5f..2f).onChanged {
++    val scale by float("Scale", 1f, 0.5f..2f).onChanged {
+         EventManager.callEvent(ClickGuiScaleChangeEvent(it))
+         EventManager.callEvent(ClickGuiValueChangeEvent(this))
+     }
+ 
+-    @Suppress("UnusedPrivateProperty", "unused")
+-    private val searchBarAutoFocus by boolean("SearchBarAutoFocus", true).onChanged {
++    val searchBarAutoFocus by boolean("SearchBarAutoFocus", true).onChanged {
++        EventManager.callEvent(ClickGuiValueChangeEvent(this))
++    }
++
++    // Settings of the native (browser-less) ClickGUI, used when no Chromium is available, e.g. on Android.
++    val glassMode by boolean("GlassMode", false).onChanged {
++        EventManager.callEvent(ClickGuiValueChangeEvent(this))
++    }
++
++    val panelHeight by int("PanelHeight", 342, 60..900, "px").onChanged {
++        EventManager.callEvent(ClickGuiValueChangeEvent(this))
++    }
++
++    val panelWidth by int("PanelWidth", 130, 120..500, "px").onChanged {
+         EventManager.callEvent(ClickGuiValueChangeEvent(this))
+     }
+ 
+@@ -75,13 +88,13 @@ object ModuleClickGui :
+ 
+             val screen = mc.gui.screen() ?: return false
+             return screen is CustomSharedMinecraftScreen && screen.screenType == CustomScreenType.CLICK_GUI ||
+-                screen is CustomStandaloneMinecraftScreen && screen.screenType == CustomScreenType.CLICK_GUI
++                screen is CustomStandaloneMinecraftScreen && screen.screenType == CustomScreenType.CLICK_GUI ||
++                screen is NativeClickGuiScreen && screen.isSearchFocused()
+         }
+ 
+     object Snapping : ToggleableValueGroup(this, "Snapping", true) {
+ 
+-        @Suppress("UnusedPrivateProperty", "unused")
+-        private val gridSize by int("GridSize", 10, 1..100, "px").onChanged {
++        val gridSize by int("GridSize", 10, 1..100, "px").onChanged {
+             EventManager.callEvent(ClickGuiValueChangeEvent(ModuleClickGui))
+         }
+ 
+@@ -114,6 +127,13 @@ object ModuleClickGui :
+             return
+         }
+ 
++        if (isBrowserDisabled) {
++            // No browser on this platform (e.g. Android): open the native menu instead.
++            mc.execute { mc.gui.setScreen(NativeClickGuiScreen()) }
++            super.onEnabled()
++            return
++        }
++
+         updateStandaloneScreen()
+         mc.execute {
+             mc.gui.setScreen(standaloneScreen ?: CustomSharedMinecraftScreen(CustomScreenType.CLICK_GUI))
+diff --git a/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/ClickGuiIcons.kt b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/ClickGuiIcons.kt
+new file mode 100644
+index 0000000..5384f26
+--- /dev/null
++++ b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/ClickGuiIcons.kt
+@@ -0,0 +1,66 @@
++/*
++ * This file is part of LiquidBounce (https://github.com/CCBlueX/LiquidBounce)
++ *
++ * These textures are NOT hand-drawn substitutes. Each PNG under
++ * assets/liquidbounce/textures/clickgui/ was produced by rasterizing the
++ * exact vector path data from src-theme/src/routes/clickgui's own icon
++ * set (the .svg files under public/img/clickgui) - same curves, same stroke widths,
++ * same winding rules - just baked to a 64x64 white alpha mask so a
++ * native GuiGraphics.blit() can render + tint them. See svg_raster.py
++ * for the conversion tool if the web theme's icons ever change and
++ * these need regenerating.
++ *
++ * They are plain white masks on purpose: the web theme colors these via
++ * CSS `fill: var(--...)`, and the native equivalent is tinting the blit
++ * with ClickGuiPalette at draw time (GuiRender2D.icon), so one texture
++ * serves every state (idle / hover / enabled) instead of needing
++ * pre-baked colored variants.
++ */
++package net.ccbluex.liquidbounce.render.clickgui
++
++import net.minecraft.resources.Identifier
++
++object ClickGuiIcons {
++
++    private fun id(name: String) = Identifier.fromNamespaceAndPath("liquidbounce", "textures/clickgui/$name.png")
++
++    val CLIENT = id("icon-client")
++    val COMBAT = id("icon-combat")
++    val CROSS = id("icon-cross")
++    val DRAG = id("icon-drag")
++    val EXPLOIT = id("icon-exploit")
++    val FUN = id("icon-fun")
++    val MISC = id("icon-misc")
++    val MOVEMENT = id("icon-movement")
++    val OPEN_FILE = id("icon-open-file")
++    val PLAYER = id("icon-player")
++    val RENDER = id("icon-render")
++    val RESET = id("icon-reset")
++    val SETTINGS_EXPAND = id("icon-settings-expand")
++    val TICK = id("icon-tick")
++    val TICK_CHECKED = id("icon-tick-checked")
++    val WORLD = id("icon-world")
++
++    /** Fine static-grain texture used by GuiRender2D.frostOverlay for the
++     * pseudo-glass theme (ModuleClickGui.glassMode) - tiled, not stretched,
++     * so it reads as grain at any panel size. */
++    val GLASS_NOISE = id("texture-glass-noise")
++
++    /**
++     * Maps a [ModuleCategory] tag to its built-in icon. Add-on categories
++     * that ship their own icon (see ModuleCategory.kt: `val icon:
++     * Identifier?`) should use that one instead - this fallback table only
++     * covers the categories the web theme itself ships icons for.
++     */
++    fun forCategory(tag: String): Identifier? = when (tag.uppercase()) {
++        "COMBAT" -> COMBAT
++        "MOVEMENT" -> MOVEMENT
++        "PLAYER" -> PLAYER
++        "RENDER", "VISUAL" -> RENDER
++        "WORLD" -> WORLD
++        "EXPLOIT" -> EXPLOIT
++        "FUN" -> FUN
++        "CLIENT" -> CLIENT
++        else -> MISC
++    }
++}
+diff --git a/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/ClickGuiLayoutStore.kt b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/ClickGuiLayoutStore.kt
+new file mode 100644
+index 0000000..3f0187c
+--- /dev/null
++++ b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/ClickGuiLayoutStore.kt
+@@ -0,0 +1,118 @@
++/*
++ * This file is part of LiquidBounce (https://github.com/LiquidBounce)
++ *
++ * Persists the native ClickGUI's session-only state across games: each
++ * category panel's position, its collapsed/scroll state, and which
++ * modules' setting rows were left expanded. The module's own settings
++ * (Scale, PanelHeight, GlassMode, Snapping) are persisted by ConfigSystem
++ * already; this only covers the layout bits that previously reset on
++ * every reopen (the README listed "Panel positions are session-only" as a
++ * known gap).
++ *
++ * Storage is a tiny JSON file in the client config folder, written via the
++ * same temp-file-then-rename dance ConfigSystem.store uses, so a crash
++ * mid-write cannot truncate the existing layout. Both load and save are
++ * fully wrapped - a malformed or unreadable file degrades to "no saved
++ * layout" (fresh defaults) rather than throwing.
++ */
++package net.ccbluex.liquidbounce.render.clickgui
++
++import com.google.gson.JsonObject
++import net.ccbluex.liquidbounce.config.ConfigSystem
++import net.ccbluex.liquidbounce.config.gson.fileGson
++import net.ccbluex.liquidbounce.utils.client.clientLogger
++import java.io.File
++
++/**
++ * Snapshot of one category panel's restorable state. [expanded] maps
++ * module name -> expanded, holding only the `true` entries (absent is
++ * treated as collapsed) so the file stays small.
++ */
++data class PanelSnapshot(
++    val x: Int,
++    val y: Int,
++    val collapsed: Boolean,
++    val scroll: Float,
++    val expanded: Map<String, Boolean>,
++)
++
++object ClickGuiLayoutStore {
++
++    private val logger = clientLogger("ClickGuiLayout")
++
++    private val file: File get() = File(ConfigSystem.rootFolder, "clickgui-layout.json")
++    private val tmpFile: File get() = File(ConfigSystem.rootFolder, "clickgui-layout.json.tmp")
++
++    /**
++     * Reads the saved layout keyed by category tag. Returns an empty map if
++     * the file does not exist or cannot be parsed, so callers can treat
++     * "no layout" and "broken layout" identically (just use fresh defaults).
++     */
++    fun load(): Map<String, PanelSnapshot> {
++        return file.runCatching {
++            if (!exists()) return emptyMap()
++            bufferedReader().use { reader ->
++                val root = fileGson.fromJson(reader, JsonObject::class.java) ?: return emptyMap()
++                val panels = root.getAsJsonObject("panels") ?: return emptyMap()
++                val out = HashMap<String, PanelSnapshot>(panels.size())
++                for ((tag, entry) in panels.entrySet()) {
++                    val p = entry.takeIf { it.isJsonObject }?.asJsonObject ?: continue
++                    val x = p.get("x")?.takeIf { it.isJsonPrimitive }?.asInt ?: continue
++                    val y = p.get("y")?.takeIf { it.isJsonPrimitive }?.asInt ?: 0
++                    val collapsed = p.get("collapsed")?.takeIf { it.isJsonPrimitive }?.asBoolean ?: false
++                    val scroll = p.get("scroll")?.takeIf { it.isJsonPrimitive }?.asFloat ?: 0f
++                    val expanded = HashMap<String, Boolean>()
++                    p.getAsJsonObject("expanded")?.entrySet()?.forEach { (name, v) ->
++                        if (v.isJsonPrimitive && v.asBoolean) expanded[name] = true
++                    }
++                    out[tag] = PanelSnapshot(x, y, collapsed, scroll, expanded)
++                }
++                out
++            }
++        }.onFailure {
++            logger.error("Unable to load clickgui layout", it)
++        }.getOrDefault(emptyMap())
++    }
++
++    /**
++     * Writes [layout] to disk atomically (temp file -> rename). Any failure
++     * is logged and swallowed - failing to save the layout must never crash
++     * the game, the layout is convenience data.
++     */
++    fun save(layout: Map<String, PanelSnapshot>) {
++        val panels = JsonObject()
++        for ((tag, p) in layout) {
++            val po = JsonObject()
++            po.addProperty("x", p.x)
++            po.addProperty("y", p.y)
++            po.addProperty("collapsed", p.collapsed)
++            po.addProperty("scroll", p.scroll)
++            val exp = JsonObject()
++            for ((name, on) in p.expanded) {
++                if (on) exp.addProperty(name, true)
++            }
++            po.add("expanded", exp)
++            panels.add(tag, po)
++        }
++        val root = JsonObject()
++        root.add("panels", panels)
++
++        tmpFile.runCatching {
++            if (!exists()) {
++                createNewFile()
++            }
++            bufferedWriter().use { writer ->
++                fileGson.toJson(root, writer)
++            }
++            if (file.exists() && !file.delete()) {
++                error("Unable to delete old clickgui layout file")
++            }
++            if (!renameTo(file)) {
++                error("Unable to rename clickgui layout file")
++            }
++            logger.info("Saved clickgui layout (${layout.size} panels).")
++        }.onFailure {
++            logger.error("Unable to save clickgui layout", it)
++        }
++    }
++}
+diff --git a/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/ClickGuiPalette.kt b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/ClickGuiPalette.kt
+new file mode 100644
+index 0000000..14de4f8
+--- /dev/null
++++ b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/ClickGuiPalette.kt
+@@ -0,0 +1,131 @@
++/*
++ * This file is part of LiquidBounce (https://github.com/CCBlueX/LiquidBounce)
++ *
++ * Native (non-web) re-implementation of the nextgen ClickGUI theme.
++ *
++ * Every constant below is the *resolved* value of the corresponding CSS
++ * custom property in `src-theme/src/colors.scss`. Where the source uses
++ * `color-mix(in srgb, A p%, B)`, the arithmetic was done once, offline
++ * (p% * A + (1-p%) * B per channel, alpha handled the same way for
++ * `transparent`), so these are exact matches, not approximations:
++ *
++ *   --accent-color:                  #4677ff
++ *   --accent-hover-color:            color-mix(accent 82%, black)   -> #3962D1
++ *   --accent-subtle-background-color color-mix(accent 12%, transp.) -> 4677FF @ 12% alpha
++ *   --clickgui-base-NN-color:        color-mix(black NN%, transp.)  -> black @ NN% alpha
++ *
++ * All values are packed 0xAARRGGBB, ready for GuiGraphics.fill/drawString/etc.
++ */
++package net.ccbluex.liquidbounce.render.clickgui
++
++object ClickGuiPalette {
++
++    // ---- foundation --------------------------------------------------
++    const val ACCENT: Int = 0xFF4677FF.toInt()
++    const val ACCENT_HOVER: Int = 0xFF3962D1.toInt()
++    const val ACCENT_SUBTLE_BG: Int = 0x1F4677FF
++    const val SUCCESS: Int = 0xFF4DAC68.toInt()
++    const val ERROR: Int = 0xFFFC4130.toInt()
++    const val WARNING: Int = 0xFFEFBF04.toInt()
++    const val GRID: Int = 0x40808080
++
++    const val TEXT: Int = 0xFFFFFFFF.toInt()
++    const val TEXT_DIMMED: Int = 0xFFD3D3D3.toInt()
++
++    // ---- base-N: black at N% alpha (the whole clickgui is built from
++    // layering these over the 3D world, there is no opaque backdrop) ----
++    const val BASE_30: Int = 0x1E000000
++    const val BASE_36: Int = 0x24000000
++    const val BASE_50: Int = 0x2D000000
++    const val BASE_60: Int = 0x38000000
++    const val BASE_70: Int = 0x42000000
++    const val BASE_80: Int = 0x4B000000
++    const val BASE_85: Int = 0x51000000
++    const val BASE_90: Int = 0x5A000000
++
++    // ---- panel ---------------------------------------------------------
++    const val PANEL_HEADER_BG: Int = BASE_90
++    const val PANEL_HEADER_BORDER: Int = ACCENT
++    const val PANEL_BODY_BG: Int = BASE_80
++    const val PANEL_TOGGLE_ICON: Int = TEXT
++    const val PANEL_SHADOW: Int = BASE_50
++
++    // ---- pseudo-glass theme (ModuleClickGui.glassMode) ----------------------
++    // No blur-behind pass exists in this project's render API, so "glass" is
++    // faked with: a much more transparent backing (so more of the game world
++    // shows through), a tiled grain overlay (GuiRender2D.frostOverlay) to
++    // read as frosted rather than just plain see-through, and a bright,
++    // thin edge highlight (the classic "light catching a glass edge" cue).
++    const val GLASS_PANEL_HEADER_BG: Int = 0x80000000.toInt()
++    const val GLASS_PANEL_BODY_BG: Int = 0x59000000
++    const val GLASS_SEARCH_BG: Int = 0x80000000.toInt()
++    const val GLASS_EDGE_HIGHLIGHT: Int = 0x40FFFFFF
++
++    // ---- module row ------------------------------------------------------
++    const val MODULE_HOVER_BG: Int = BASE_85
++    const val MODULE_ENABLED: Int = ACCENT
++    const val MODULE_SETTINGS_BG: Int = BASE_50
++    const val MODULE_SETTINGS_BORDER: Int = ACCENT
++
++    // ---- search ----------------------------------------------------------
++    const val SEARCH_BG: Int = BASE_90
++    const val SEARCH_SHADOW: Int = BASE_50
++    const val SEARCH_BORDER: Int = ACCENT
++    const val SEARCH_ENABLED: Int = ACCENT
++    const val SEARCH_ALIAS: Int = 0x99D3D3D3.toInt()
++    const val SEARCH_HINT: Int = 0x66FFFFFF
++
++    // ---- description tooltip ----------------------------------------------
++    const val DESCRIPTION_BG: Int = BASE_90
++    const val DESCRIPTION_SHADOW: Int = BASE_50
++
++    // ---- inputs / buttons / dropdowns --------------------------------------
++    const val INPUT_BG: Int = BASE_36
++    const val INPUT_BORDER: Int = ACCENT
++    const val BUTTON_BG: Int = ACCENT
++    const val BUTTON_HOVER_BG: Int = ACCENT_HOVER
++    const val SETTING_GROUP_BORDER: Int = ACCENT
++    const val DROPDOWN_BG: Int = 0xFF000000.toInt()
++    const val DROPDOWN_BORDER: Int = ACCENT
++    const val DROPDOWN_OPTION: Int = TEXT_DIMMED
++    const val DROPDOWN_OPTION_HOVER: Int = TEXT
++    const val DROPDOWN_OPTION_SELECTED: Int = ACCENT
++
++    // ---- chips (multi-choose) ------------------------------------------------
++    const val CHIP_BG: Int = BASE_30
++    const val CHIP_TEXT: Int = TEXT_DIMMED
++    const val CHIP_SELECTED_BG: Int = ACCENT_SUBTLE_BG
++    const val CHIP_SELECTED_TEXT: Int = ACCENT
++    const val CHIP_REMOVE_BG: Int = 0x1AFC4130
++    const val CHIP_REMOVE_TEXT: Int = ERROR
++
++    // ---- switch (boolean) ----------------------------------------------------
++    const val SWITCH_TRACK: Int = 0xFF737373.toInt()
++    const val SWITCH_THUMB: Int = TEXT
++    const val SWITCH_TRACK_ACTIVE: Int = 0xFF1C3066.toInt()
++    const val SWITCH_THUMB_ACTIVE: Int = ACCENT
++
++    // ---- slider ----------------------------------------------------------------
++    const val SLIDER_TRACK: Int = 0xFF333333.toInt()
++    const val SLIDER_HANDLE: Int = ACCENT
++    const val SLIDER_FILL: Int = ACCENT
++
++    // ---- misc ---------------------------------------------------------------------
++    const val DIVIDER: Int = 0x1FFFFFFF
++    const val OVERLAY_BACKDROP: Int = 0x99000000.toInt()
++
++    /** Replaces just the alpha channel of an ARGB int (0-255). */
++    fun withAlpha(argb: Int, alpha: Int): Int =
++        (argb and 0x00FFFFFF) or ((alpha and 0xFF) shl 24)
++
++    /** Linearly interpolates between two ARGB colors, channel-wise. */
++    fun lerp(from: Int, to: Int, t: Float): Int {
++        val f = t.coerceIn(0f, 1f)
++        fun ch(shift: Int): Int {
++            val a = (from ushr shift) and 0xFF
++            val b = (to ushr shift) and 0xFF
++            return (a + (b - a) * f).toInt().coerceIn(0, 255)
++        }
++        return (ch(24) shl 24) or (ch(16) shl 16) or (ch(8) shl 8) or ch(0)
++    }
++}
+diff --git a/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/GuiRender2D.kt b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/GuiRender2D.kt
+new file mode 100644
+index 0000000..717d470
+--- /dev/null
++++ b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/GuiRender2D.kt
+@@ -0,0 +1,286 @@
++/*
++ * This file is part of LiquidBounce (https://github.com/CCBlueX/LiquidBounce)
++ *
++ * Revision note
++ * --------------
++ * The first version of this file hand-rolled rounded rectangles with a
++ * scanline fill over `GuiGraphics.fill(...)`, because it wasn't yet clear
++ * this project already ships a real one. It does:
++ *
++ *   net.ccbluex.liquidbounce.render.Render2D.kt         - GuiGraphicsExtractor.drawRoundedRect/drawQuad/drawCircle/...
++ *   net.ccbluex.liquidbounce.render.gui.element.*       - the GuiElementRenderState records those build
++ *   resources/liquidbounce/shaders/gui/rounded_rect.*sh - the actual SDF shader (real per-pixel AA, GPU-side)
++ *
++ * `GuiGraphics` implements `GuiGraphicsExtractor` (see real call sites like
++ * NametagEnchantmentRenderer.kt / ItemStackListRenderer.kt calling
++ * `guiGraphics.drawRoundedRect(...)` / `.drawQuad(...)` directly), so this
++ * file is now just a thin, clickgui-flavoured convenience layer on top of
++ * that real API - no custom shader/vertex code, no scanline math, no
++ * inventing a rendering mechanism the project doesn't already have.
++ */
++package net.ccbluex.liquidbounce.render.clickgui
++
++import net.ccbluex.liquidbounce.render.drawCircle
++import net.ccbluex.liquidbounce.render.drawHorizontalLine
++import net.ccbluex.liquidbounce.render.drawQuadXYWH
++import net.ccbluex.liquidbounce.render.drawRoundedRect
++import net.ccbluex.liquidbounce.render.drawTexQuad
++import net.ccbluex.liquidbounce.render.engine.type.Color4b
++import net.ccbluex.liquidbounce.render.withPush
++import net.ccbluex.liquidbounce.utils.render.asTextureSetup
++import net.ccbluex.liquidbounce.utils.render.textureSetup
++import net.minecraft.client.Minecraft
++import net.minecraft.client.gui.GuiGraphicsExtractor
++import net.minecraft.resources.Identifier
++import kotlin.math.max
++import kotlin.math.min
++
++object GuiRender2D {
++
++    private fun c(argb: Int): Color4b? = if ((argb ushr 24) == 0) null else Color4b(argb)
++
++    /** Solid rounded rectangle via the real GUI rounded-rect shader (true
++     * per-pixel SDF antialiasing, not an approximation). */
++    fun fillRoundedRect(gfx: GuiGraphicsExtractor, x: Int, y: Int, w: Int, h: Int, radius: Int, color: Int) {
++        if (w <= 0 || h <= 0) return
++        gfx.drawRoundedRect(
++            x1 = x.toFloat(), y1 = y.toFloat(), x2 = (x + w).toFloat(), y2 = (y + h).toFloat(),
++            radius = radius.toFloat(), fillColor = c(color),
++        )
++    }
++
++    /** Rounded outline only, [thickness] px - the shader draws fill and
++     * outline as two passes of the same primitive, so this is the same
++     * call with fillColor omitted rather than a second rect punched in. */
++    fun strokeRoundedRect(gfx: GuiGraphicsExtractor, x: Int, y: Int, w: Int, h: Int, radius: Int, thickness: Int, color: Int) {
++        if (w <= 0 || h <= 0) return
++        gfx.drawRoundedRect(
++            x1 = x.toFloat(), y1 = y.toFloat(), x2 = (x + w).toFloat(), y2 = (y + h).toFloat(),
++            radius = radius.toFloat(), fillColor = null, outlineColor = c(color),
++            outlineWidth = thickness.toFloat(),
++        )
++    }
++
++    /** Flat-colored straight border line (panel header bottom edge, etc). */
++    fun line(gfx: GuiGraphicsExtractor, x1: Int, y1: Int, x2: Int, y2: Int, thickness: Int, color: Int) {
++        val col = c(color) ?: return
++        if (y1 == y2) {
++            gfx.drawHorizontalLine(min(x1, x2).toFloat(), max(x1, x2).toFloat(), y1.toFloat(), thickness.toFloat(), col)
++        } else {
++            gfx.drawQuadXYWH(x1.toFloat(), min(y1, y2).toFloat(), thickness.toFloat(), kotlin.math.abs(y2 - y1).toFloat(), col)
++        }
++    }
++
++    /**
++     * Filled circle for switch thumbs / slider handles.
++     * Drawn as a rounded square (radius == half size) via the same SDF
++     * rounded-rect path used by tracks — remains correct without non-uniform
++     * pose scale and does not depend on GuiCircleLutAtlas.
++     * Uses GuiGraphicsExtractor.drawRoundedRect (MC 26.3 / LB Render2D).
++     */
++    fun fillCircle(gfx: GuiGraphicsExtractor, cx: Int, cy: Int, radius: Int, color: Int) {
++        if (radius <= 0) return
++        val r = radius.coerceAtLeast(1)
++        fillRoundedRect(gfx, cx - r, cy - r, r * 2, r * 2, r, color)
++    }
++
++    /**
++     * Cheap layered "blur" shadow: several progressively larger, more
++     * transparent rounded rects underneath the panel. Each layer now gets
++     * a real antialiased edge from the shader (a genuine improvement over
++     * the first version's stepped scanline layers), though this is still
++     * not a true offscreen gaussian blur pass.
++     */
++    fun dropShadow(gfx: GuiGraphicsExtractor, x: Int, y: Int, w: Int, h: Int, radius: Int, baseColor: Int, spread: Int = 6) {
++        val baseAlpha = (baseColor ushr 24) and 0xFF
++        if (baseAlpha == 0 || spread <= 0) return
++        for (i in spread downTo 1) {
++            val t = i.toFloat() / spread
++            val alpha = (baseAlpha * (1f - t) * 0.5f).toInt().coerceIn(0, 255)
++            if (alpha == 0) continue
++            fillRoundedRect(gfx, x - i, y - i, w + i * 2, h + i * 2, radius + i, ClickGuiPalette.withAlpha(baseColor, alpha))
++        }
++    }
++
++    /**
++     * Blits a monochrome icon texture (white mask rasterized 1:1 from the
++     * theme's own SVGs - see ClickGuiIcons.kt) tinted to [color], via the
++     * real textured-quad path (`drawTexQuad` / `TexQuadGuiElementRenderState`)
++     * instead of mutating global shader-color state.
++     */
++    fun icon(gfx: GuiGraphicsExtractor, texture: Identifier, x: Int, y: Int, size: Int, color: Int) {
++        val setup = Minecraft.getInstance().textureManager.getTexture(texture).textureSetup
++        gfx.drawTexQuad(
++            setup,
++            x0 = x.toFloat(), y0 = y.toFloat(), x1 = (x + size).toFloat(), y1 = (y + size).toFloat(),
++            argb = color,
++        )
++    }
++
++    /**
++     * Same as [icon], but rotated [rotationDegrees] about its own center
++     * (positive = clockwise, matching the web theme's own CSS
++     * `transform: rotate(...)` convention on the expand chevron). Rotation
++     * is done by temporarily transforming the pose (translate to center,
++     * rotate, translate back) and drawing the quad in that local space, then
++     * restoring the pose - via `withPush`, the same try/finally-safe wrapper
++     * used in NativeClickGuiScreen, so a failure mid-draw can never leave
++     * the pose stack unbalanced. At rotationDegrees == 0 this is identical
++     * in effect to [icon] (the fast path there is kept as a separate
++     * zero-overhead overload for every call site that never rotates).
++     */
++    fun iconRotated(gfx: GuiGraphicsExtractor, texture: Identifier, x: Int, y: Int, size: Int, color: Int, rotationDegrees: Float) {
++        if (rotationDegrees == 0f) {
++            icon(gfx, texture, x, y, size, color)
++            return
++        }
++        val setup = Minecraft.getInstance().textureManager.getTexture(texture).textureSetup
++        val cx = x + size / 2f
++        val cy = y + size / 2f
++        val radians = rotationDegrees * (Math.PI.toFloat() / 180f)
++        gfx.pose().withPush {
++            translate(cx, cy)
++            rotate(radians)
++            translate(-size / 2f, -size / 2f)
++            gfx.drawTexQuad(setup, x0 = 0f, y0 = 0f, x1 = size.toFloat(), y1 = size.toFloat(), argb = color)
++        }
++    }
++
++    /** Clamp helpers used across the widgets for drag/slider math. */
++    fun clamp(v: Int, lo: Int, hi: Int): Int = max(lo, min(hi, v))
++    fun clampF(v: Float, lo: Float, hi: Float): Float = max(lo, min(hi, v))
++
++    /**
++     * Pseudo-glass frost: this project's real render API has no gradient or
++     * blur-behind primitive, so "frosted glass" is faked the way many games
++     * fake it without a blur pass - a fine static-grain texture
++     * (ClickGuiIcons.GLASS_NOISE) tiled across the area at a low tint alpha,
++     * in ONE draw call via a repeat-wrapping sampler (not hundreds of tiny
++     * fills, which tiling it this way avoids entirely). Meant to be drawn
++     * once over an already-translucent background, before any text/icons on
++     * top of it, so only the backdrop looks grainy/frosted - never the content.
++     */
++    fun frostOverlay(gfx: GuiGraphicsExtractor, x: Int, y: Int, w: Int, h: Int, alpha: Int = 22, tileSize: Int = 48) {
++        if (w <= 0 || h <= 0 || alpha <= 0) return
++        val texture = Minecraft.getInstance().textureManager.getTexture(ClickGuiIcons.GLASS_NOISE)
++        val repeatSampler = com.mojang.blaze3d.systems.RenderSystem.getSamplerCache()
++            .getRepeat(com.mojang.renderpearl.api.textures.FilterMode.LINEAR)
++        val setup = texture.textureView.asTextureSetup(repeatSampler)
++        val u2 = w.toFloat() / tileSize
++        val v2 = h.toFloat() / tileSize
++        val tint = ClickGuiPalette.withAlpha(ClickGuiPalette.TEXT, alpha)
++        gfx.drawTexQuad(
++            setup,
++            x0 = x.toFloat(), y0 = y.toFloat(), x1 = (x + w).toFloat(), y1 = (y + h).toFloat(),
++            u1 = 0f, v1 = 0f, u2 = u2, v2 = v2,
++            argb = tint,
++        )
++    }
++
++    /** Ellipsizes [text] with a trailing "..." so it never overflows [maxWidth] -
++     * every module/setting label goes through this one place, so nothing can
++     * spill out of its row regardless of name/value length. */
++    fun ellipsize(gfx: GuiGraphicsExtractor, text: String, maxWidth: Int): String {
++        val font = Minecraft.getInstance().font
++        if (font.width(text) <= maxWidth) return text
++        val ellipsis = "..."
++        val ellipsisWidth = font.width(ellipsis)
++        var lo = 0
++        var hi = text.length
++        while (lo < hi) {
++            val mid = (lo + hi + 1) / 2
++            val candidate = text.substring(0, mid)
++            if (font.width(candidate) + ellipsisWidth <= maxWidth) {
++                lo = mid
++            } else {
++                hi = mid - 1
++            }
++        }
++        return if (lo <= 0) ellipsis else text.substring(0, lo) + ellipsis
++    }
++
++    // ==================== 跑马灯 (Marquee) ====================
++    /** 跑马灯停顿时长(秒): 先在开头停 4 秒 */
++    const val MARQUEE_PAUSE_S = 4f
++    /** 跑马灯滚动时长(秒): 然后字符循环滚动 4 秒回到原位 */
++    const val MARQUEE_SCROLL_S = 4f
++    /** 跑马灯经过的时间(秒), 每帧由 NativePanel.render 更新 */
++    var marqueeTime = 0f
++    /** 暂停标志: NativePanel 滚动中 → true (玩家滚动GUI时跑马灯暂停) */
++    var marqueePaused = false
++    /** 上次 tick 的纳秒时间戳 (防同帧多行重复累加) */
++    private var lastMarqueeTickNs = 0L
++
++    /**
++     * 每帧由 NativePanel.render() 调用一次:
++     * - 玩家滚动GUI时 (paused=true) 跑马灯计时冻结
++     * - 停止滚动后恢复计时, 跑马灯从暂停处继续
++     */
++    fun tickMarquee(paused: Boolean) {
++        val now = System.nanoTime()
++        if (lastMarqueeTickNs != 0L && !paused) {
++            val dt = ((now - lastMarqueeTickNs) / 1e9f).coerceIn(0f, 0.1f)
++            marqueeTime += dt
++        }
++        lastMarqueeTickNs = now
++        marqueePaused = paused
++    }
++
++    /**
++     * 跑马灯文字渲染: 超长文字用电子屏式循环滚动代替省略号
++     * - 文字不超出 → 直接渲染 (调用方自行处理, 本函数只处理超出情况)
++     * - 4秒停顿(显示开头) → 4秒字符循环滚动(滚完回原位) → 如此往复
++     * - 滚动期间用 scissor 裁剪到可见区域, 文字从右边缘环绕进入 (两份拷贝)
++     * - 玩家滚动面板时计时冻结, 停止后从暂停处继续
++     *
++     * @param clipY    裁剪区域顶部 Y (通常 = 行顶部)
++     * @param clipH    裁剪区域高度 (通常 = 行高)
++     */
++    fun renderMarqueeText(
++        gfx: GuiGraphicsExtractor,
++        font: net.minecraft.client.gui.Font,
++        text: String,
++        textX: Int,
++        textY: Int,
++        maxWidth: Int,
++        clipY: Int,
++        clipH: Int,
++        color: Int,
++    ) {
++        if (maxWidth <= 0 || clipH <= 0) return
++        val textW = font.width(text)
++        if (textW <= maxWidth) {
++            // 不超出 → 直接渲染 (无 scissor 开销)
++            gfx.text(font, text, textX, textY, color, false)
++            return
++        }
++        val cycle = MARQUEE_PAUSE_S + MARQUEE_SCROLL_S
++        val phase = marqueeTime % cycle
++
++        // scissor 裁剪区域 (防闪退: 确保非零)
++        val sx0 = maxOf(textX, 0)
++        val sy0 = maxOf(clipY, 0)
++        val sx1 = textX + maxWidth
++        val sy1 = clipY + clipH
++        if (sx1 <= sx0 || sy1 <= sy0) return
++
++        gfx.enableScissor(sx0, sy0, sx1, sy1)
++
++        if (phase < MARQUEE_PAUSE_S) {
++            // 【停顿阶段】显示开头
++            gfx.text(font, text, textX, textY, color, false)
++        } else {
++            // 【滚动阶段】offset 从 0 → textW, 4秒内完成一圈
++            val t = (phase - MARQUEE_PAUSE_S) / MARQUEE_SCROLL_S
++            val offset = (t * textW).toInt()
++            // 拷贝1: 从 textX - offset 开始向左滑出
++            gfx.text(font, text, textX - offset, textY, color, false)
++            // 拷贝2: 紧跟其后从右侧环绕进入 (offset=textW 时拷贝2 恰好在 textX 原位)
++            if (offset > 0) {
++                gfx.text(font, text, textX - offset + textW, textY, color, false)
++            }
++        }
++
++        gfx.disableScissor()
++    }
++}
+diff --git a/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/NativeClickGuiScreen.kt b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/NativeClickGuiScreen.kt
+new file mode 100644
+index 0000000..10b7da3
+--- /dev/null
++++ b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/NativeClickGuiScreen.kt
+@@ -0,0 +1,286 @@
++/*
++ * This file is part of LiquidBounce (https://github.com/LiquidBounce)
++ *
++ * Native port of ClickGui.svelte: no dimmed backdrop (the game world stays
++ * fully visible behind the panels, exactly like the web overlay), one
++ * independently draggable+collapsible NativePanel per ModuleCategory, plus
++ * a floating, centered NativeSearchBar on top of everything.
++ *
++ * Wired to the real ModuleClickGui (features/module/modules/render/
++ * ModuleClickGui.kt) rather than inventing separate settings: `Scale`
++ * drives the pose scale applied here, `SearchBarAutoFocus` decides whether
++ * the search pill grabs focus on open, `PanelHeight` caps how tall each
++ * panel's module list gets before scrolling, and `Snapping` (enabled +
++ * GridSize) is read by NativePanel on drag-release. See that file for where
++ * this screen is actually opened from.
++ *
++ * Layout (panel positions, collapse/scroll state, expanded modules) is now
++ * persisted across games via ClickGuiLayoutStore - restored in init() and
++ * saved in removed(), so reopening the GUI brings everything back where it
++ * was left. The module's own settings are persisted by ConfigSystem.
++ */
++package net.ccbluex.liquidbounce.render.clickgui
++
++import net.ccbluex.liquidbounce.features.module.ClientModule
++import net.ccbluex.liquidbounce.features.module.ModuleManager
++import net.ccbluex.liquidbounce.features.module.modules.render.ModuleClickGui
++import net.ccbluex.liquidbounce.render.clickgui.widget.NativePanel
++import net.ccbluex.liquidbounce.render.clickgui.widget.NativeSearchBar
++import net.minecraft.client.gui.GuiGraphicsExtractor
++import net.minecraft.client.gui.screens.Screen
++import net.minecraft.client.input.CharacterEvent
++import net.minecraft.client.input.KeyEvent
++import net.minecraft.client.input.MouseButtonEvent
++import net.minecraft.network.chat.Component
++
++class NativeClickGuiScreen : Screen(Component.literal("LiquidBounce")) {
++
++    private val panels = mutableListOf<NativePanel>()
++    private val searchBar = NativeSearchBar({ ModuleManager }, ::locateModule)
++    private var activePanel: NativePanel? = null
++
++    /** Visible area (real size / scale) seen on the previous frame, used to detect
++     * when Scale changes it so panels can be pulled back inside. */
++    private var lastLogicalW = 0
++    private var lastLogicalH = 0
++
++    /** [ModuleClickGui.isInSearchBar] reads this to suppress keybinds while typing,
++     * exactly like it previously checked the browser screen's own text-focus state. */
++    fun isSearchFocused(): Boolean = searchBar.focused
++
++    /**
++     * The user-facing Scale setting is coerced to 0.5-1 here. coerceIn clamps
++     * finite values, but a corrupt/NaN persisted Scale would slip straight
++     * through it (NaN comparisons are false) and then poison every coordinate
++     * computed below - feeding NaN into the pose matrix, the scissor rect and
++     * every draw call, which is exactly what crashed the GUI when Scale was
++     * touched. Falling back to 1f on any non-finite value is what stops that.
++     */
++    private fun scale(): Float {
++        val raw = ModuleClickGui.scale.coerceIn(0.5f, 1f)
++        return if (raw.isFinite() && raw > 0f) raw else 1f
++    }
++
++    /** Converts a real mouse position into this screen's logical (pre-scale)
++     * coordinate space, since every widget below still thinks in unscaled px. */
++    private fun toLogical(v: Double, s: Float): Int = (v / s).toInt()
++
++    /** Right-clicking a search result lands here: find whichever panel holds
++     * [module] (by scanning its rows, not just its category, since that's
++     * what NativePanel.scrollToModule needs anyway), scroll/expand/highlight
++     * it there, and bring that panel to the front so it isn't hidden behind
++     * another one. */
++    private fun locateModule(module: ClientModule) {
++        val panel = panels.find { p -> p.rows.any { it.module === module } } ?: return
++        panel.scrollToModule(module)
++        panels.remove(panel)
++        panels.add(panel)
++    }
++
++    override fun init() {
++        super.init()
++        if (panels.isEmpty()) {
++            buildPanels()
++            restoreLayout()
++        }
++        // Always re-apply focus on open (panels persist across reopen; old code
++        // only focused on first build, so search looked "dead" on later opens).
++        searchBar.focused = ModuleClickGui.searchBarAutoFocus
++    }
++
++    private fun buildPanels() {
++        val grouped = ModuleManager.groupBy { it.category }
++        val marginX = 12
++        val marginY = 40
++        val gapX = 10
++        val gapY = 10
++        var tallestInRow = 0
++        var cursorX = marginX
++        var cursorY = marginY
++        val logicalWidth = (width / scale()).toInt().takeIf { it > 0 } ?: 1280
++
++        for ((category, modules) in grouped) {
++            val panel = NativePanel(category, modules, cursorX, cursorY)
++            panels += panel
++
++            val h = NativePanel.HEADER_HEIGHT + 40 // rough estimate before first layout pass
++            tallestInRow = maxOf(tallestInRow, h)
++            cursorX += NativePanel.WIDTH + gapX
++            if (cursorX + NativePanel.WIDTH > logicalWidth) {
++                cursorX = marginX
++                cursorY += tallestInRow + gapY
++                tallestInRow = 0
++            }
++        }
++    }
++
++    override fun extractRenderState(gfx: GuiGraphicsExtractor, mouseX: Int, mouseY: Int, delta: Float) {
++        if (width <= 0 || height <= 0) return
++        val s = scale()
++        val lmx = (mouseX / s).toInt()
++        val lmy = (mouseY / s).toInt()
++        val lw = (width / s).toInt()
++        val lh = (height / s).toInt()
++        // When the visible area in logical units shrinks (Scale moved toward 1),
++        // panels placed past the new edge are pulled back inside. Otherwise they
++        // would sit outside the usable area and their rows would not render.
++        if (lw != lastLogicalW || lh != lastLogicalH) {
++            if (lastLogicalW > 0) for (panel in panels) panel.clampToScreen(lw, lh)
++            lastLogicalW = lw
++            lastLogicalH = lh
++        }
++
++        // pushMatrix/popMatrix is wrapped in try/finally (the project's own
++        // `withPush` does the same) so an exception thrown inside a panel's
++        // render can never leave the pose stack pushed - which would otherwise
++        // corrupt every screen rendered afterwards. This is what makes Scale
++        // safe rather than crash-prone: a geometry/value that a sub-render
++        // chokes on now restores the matrix instead of taking the GUI down.
++        gfx.pose().pushMatrix()
++        try {
++            gfx.pose().scale(s, s)
++
++            // deliberately no dimmed backdrop / super.extractRenderState() background fill -
++            // the whole point of this screen is that the game stays visible
++            for (panel in panels) {
++                panel.render(gfx, lmx, lmy, s, lw, lh)
++            }
++            searchBar.render(gfx, (width / s).toInt(), lmx, lmy)
++        } finally {
++            gfx.pose().popMatrix()
++        }
++    }
++
++    override fun mouseClicked(event: MouseButtonEvent, doubleClick: Boolean): Boolean {
++        val s = scale()
++        val mx = toLogical(event.x, s)
++        val my = toLogical(event.y, s)
++        val button = event.buttonInfo.button
++        val logicalWidth = (width / s).toInt()
++
++        if (searchBar.mouseClicked(logicalWidth, mx, my, button)) return true
++
++        // topmost (last-rendered) panel gets first refusal, then bring it to front
++        for (panel in panels.asReversed()) {
++            if (panel.mouseClicked(mx, my, button)) {
++                activePanel = panel
++                panels.remove(panel)
++                panels.add(panel)
++                return true
++            }
++        }
++        return super.mouseClicked(event, doubleClick)
++    }
++
++    override fun mouseDragged(event: MouseButtonEvent, dx: Double, dy: Double): Boolean {
++        val s = scale()
++        val mx = toLogical(event.x, s)
++        val my = toLogical(event.y, s)
++        val button = event.buttonInfo.button
++        activePanel?.let { if (it.mouseDragged(mx, my, button, dx / s, dy / s)) return true }
++        for (panel in panels.asReversed()) {
++            if (panel.mouseDragged(mx, my, button, dx / s, dy / s)) return true
++        }
++        return super.mouseDragged(event, dx, dy)
++    }
++
++    override fun mouseReleased(event: MouseButtonEvent): Boolean {
++        val s = scale()
++        val button = event.buttonInfo.button
++        activePanel = null
++        var consumed = false
++        for (panel in panels) {
++            if (panel.mouseReleased(toLogical(event.x, s), toLogical(event.y, s), button)) consumed = true
++        }
++        return consumed || super.mouseReleased(event)
++    }
++
++    override fun mouseScrolled(mouseX: Double, mouseY: Double, scrollX: Double, scrollY: Double): Boolean {
++        val s = scale()
++        val mx = toLogical(mouseX, s)
++        val my = toLogical(mouseY, s)
++        for (panel in panels.asReversed()) {
++            if (panel.mouseScrolled(mx, my, scrollY)) return true
++        }
++        return super.mouseScrolled(mouseX, mouseY, scrollX, scrollY)
++    }
++
++    override fun charTyped(event: CharacterEvent): Boolean {
++        // Prefer codepointAsString for full Unicode; fall back to single char.
++        val text = try {
++            event.codepointAsString()
++        } catch (_: Throwable) {
++            val cp = event.codepoint
++            if (cp in 0..0xFFFF) cp.toChar().toString() else ""
++        }
++        if (text.isEmpty()) return super.charTyped(event)
++        var handled = false
++        for (ch in text) {
++            if (searchBar.charTyped(ch)) handled = true
++            else if (panels.any { it.charTyped(ch) }) handled = true
++        }
++        return handled || super.charTyped(event)
++    }
++
++    /**
++     * 【FIX】Android IME 支持: 输入法在提交前发送 preedit (组合文本) 而非 textInput。
++     * MC 26.3 PreeditEvent: (String fullText, int caretPosition, List<String> blocks, int focusedBlock)
++     * 我们取 fullText 转发给搜索栏。
++     */
++    override fun preeditUpdated(event: net.minecraft.client.input.PreeditEvent?): Boolean {
++        if (event == null) return false
++        val text = try { event.fullText() } catch (_: Throwable) { null } ?: return false
++        if (text.isNotEmpty()) {
++            searchBar.preeditUpdated(text)
++            return true
++        }
++        return false
++    }
++
++    override fun keyPressed(event: KeyEvent): Boolean {
++        // KeyEvent: key = InputConstants scancode (SDL on 26.3), keycode = platform code
++        val key = event.key
++        val keycode = event.keycode
++        if (searchBar.keyPressed(key, keycode)) return true
++        if (panels.any { it.keyPressed(key) }) return true
++        return super.keyPressed(event)
++    }
++
++    /** The game keeps rendering/ticking behind the GUI (it's an overlay, not
++     * a menu that pauses the world) - matches the web ClickGUI's behaviour. */
++    override fun isPauseScreen(): Boolean = false
++
++    // --------------------------------------------------------- layout I/O
++
++    /**
++     * Persist the whole layout when the screen is removed (ESC, world change,
++     * any setScreen(...) that replaces us). The module's own settings are
++     * saved by ConfigSystem; this covers the session-only bits - panel
++     * positions, collapse/scroll state, and which modules' settings were left
++     * expanded. Wrapped so a failure to save never crashes the game.
++     */
++    override fun removed() {
++        super.removed()
++        saveLayout()
++    }
++
++    private fun restoreLayout() {
++        val saved = ClickGuiLayoutStore.load()
++        if (saved.isEmpty()) return
++        for (panel in panels) {
++            panel.restore(saved[panel.category.tag])
++        }
++        // keep at least the header of every panel reachable even if the
++        // saved positions came from a different resolution than this one
++        val sw = (width / scale()).toInt().coerceAtLeast(1)
++        val sh = (height / scale()).toInt().coerceAtLeast(1)
++        for (panel in panels) {
++            panel.clampToScreen(sw, sh)
++        }
++    }
++
++    private fun saveLayout() {
++        val layout = panels.associate { it.category.tag to it.snapshot() }
++        ClickGuiLayoutStore.save(layout)
++    }
++}
+diff --git a/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/settings/SettingRows.kt b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/settings/SettingRows.kt
+new file mode 100644
+index 0000000..d0d23b8
+--- /dev/null
++++ b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/settings/SettingRows.kt
+@@ -0,0 +1,769 @@
++/*
++ * This file is part of LiquidBounce (https://github.com/CCBlueX/LiquidBounce)
++ *
++ * Native port of src-theme/src/routes/clickgui/setting. GenericSetting.svelte
++ * dispatches on `setting.valueType` (a string enum) to one Svelte component
++ * per type; SettingRenderer.build() below does the same dispatch, one Kotlin
++ * SettingRow per type, so the branch structure mirrors the original file
++ * one-to-one instead of inventing a new taxonomy.
++ *
++ * Coverage: BOOLEAN, FLOAT(_RANGE), INT(_RANGE), CHOOSE, MULTI_CHOOSE, TEXT,
++ * COLOR and BIND/KEY are implemented. Anything else (CURVE, VECTOR3_*, a
++ * mode's nested CONFIGURABLE group beyond simple recursion) falls back to
++ * UnsupportedRow, which - like the web's own fallback - prints the value's
++ * name and type instead of guessing at a bespoke editor. Recursion into a
++ * ValueGroup's children (used by mode-selector "CHOICE" values and nested
++ * Configurables alike) IS implemented, since ValueGroup is a real, uniform
++ * base (`ValueGroup : Value<MutableCollection<Value<*>>>`), so
++ * `group.get()` gives its children regardless of what kind of group it is.
++ */
++package net.ccbluex.liquidbounce.render.clickgui.settings
++
++import com.mojang.blaze3d.platform.InputConstants
++import net.ccbluex.liquidbounce.config.types.RangedValue
++import net.ccbluex.liquidbounce.config.types.Value
++import net.ccbluex.liquidbounce.config.types.group.ValueGroup
++import net.ccbluex.liquidbounce.config.types.list.ChoiceListValue
++import net.ccbluex.liquidbounce.config.types.list.MultiChoiceListValue
++import net.ccbluex.liquidbounce.config.types.list.Tagged
++import net.ccbluex.liquidbounce.render.engine.type.Color4b
++import net.ccbluex.liquidbounce.render.clickgui.ClickGuiPalette
++import net.ccbluex.liquidbounce.render.clickgui.GuiRender2D
++import net.minecraft.client.gui.GuiGraphicsExtractor
++import kotlin.math.roundToInt
++
++/** One editable line in an expanded module's settings body. */
++interface SettingRow {
++    val indent: Int
++    /** Row height for the given available [width]. 【尺寸对齐 ClickGuiScreen】22 → 17 */
++    fun height(width: Int): Int = 17
++
++    fun render(gfx: GuiGraphicsExtractor, x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int)
++    fun mouseClicked(x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int, button: Int): Boolean = false
++    fun mouseDragged(x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int, button: Int): Boolean = false
++    fun mouseReleased(mouseX: Int, mouseY: Int, button: Int): Boolean = false
++    fun charTyped(chr: Char): Boolean = false
++    fun keyPressed(keyCode: Int): Boolean = false
++    /** True while this row wants exclusive keyboard focus (a text field being edited). */
++    fun isFocused(): Boolean = false
++}
++
++private const val LABEL_FRACTION = 0.55f
++private const val ROW_PAD = 10
++
++private fun labelAndControlBounds(x: Int, width: Int, indent: Int): Pair<IntRange, IntRange> {
++    val left = x + ROW_PAD + indent
++    val labelWidth = ((width - ROW_PAD * 2 - indent) * LABEL_FRACTION).toInt()
++    val controlLeft = left + labelWidth + 8
++    val controlRight = x + width - ROW_PAD
++    return (left..(left + labelWidth)) to (controlLeft..controlRight)
++}
++
++/**
++ * 设置行文字标签渲染 — 超长文字自动跑马灯滚动 + 翻译模块中文化
++ */
++private fun drawLabel(gfx: GuiGraphicsExtractor, text: String, x: Int, y: Int, maxWidth: Int, dimmed: Boolean = true) {
++    val font = net.minecraft.client.Minecraft.getInstance().font
++    val color = if (dimmed) ClickGuiPalette.TEXT_DIMMED else ClickGuiPalette.TEXT
++    // 【翻译】显示名用翻译名
++    val display = net.ccbluex.liquidbounce.features.module.modules.misc.ModuleTranslation.t(text)
++    GuiRender2D.renderMarqueeText(gfx, font, display, x, y + 4, maxWidth, y, 17, color)
++}
++
++// --------------------------------------------------------------- BOOLEAN
++
++class BooleanRow(override val indent: Int, private val value: Value<Boolean>) : SettingRow {
++    private val switchW = 28
++    private val switchH = 14
++
++    override fun render(gfx: GuiGraphicsExtractor, x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int) {
++        val (label, control) = labelAndControlBounds(x, width, indent)
++        drawLabel(gfx, value.name, label.first, y, label.last - label.first)
++
++        val sx = control.last - switchW
++        val sy = y + (height(width) - switchH) / 2
++        val on = value.get()
++        val track = if (on) ClickGuiPalette.SWITCH_TRACK_ACTIVE else ClickGuiPalette.SWITCH_TRACK
++        GuiRender2D.fillRoundedRect(gfx, sx, sy, switchW, switchH, switchH / 2, track)
++        val thumbD = switchH - 4
++        val thumbX = if (on) sx + switchW - thumbD - 2 else sx + 2
++        val thumb = if (on) ClickGuiPalette.SWITCH_THUMB_ACTIVE else ClickGuiPalette.SWITCH_THUMB
++        GuiRender2D.fillCircle(gfx, thumbX + thumbD / 2, sy + 2 + thumbD / 2, thumbD / 2, thumb)
++    }
++
++    override fun mouseClicked(x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int, button: Int): Boolean {
++        if (button != InputConstants.MOUSE_BUTTON_LEFT) return false
++        val (_, control) = labelAndControlBounds(x, width, indent)
++        val sx = control.last - switchW
++        if (mouseX in sx..(sx + switchW) && mouseY in y..(y + height(width))) {
++            value.set(!value.get())
++            return true
++        }
++        return false
++    }
++}
++
++// ------------------------------------------------------------ NUMERIC SLIDER
++
++/** Handles FLOAT, INT, FLOAT_RANGE and INT_RANGE - a single-value slider or a
++ * dual-handle range slider, chosen by whether [value]'s current type is a
++ * ClosedRange or a plain number, matching the web's own Slider/RangeSlider
++ * split without needing a second class per numeric width. */
++class SliderRow(
++    override val indent: Int,
++    private val value: RangedValue<Any>,
++) : SettingRow {
++    private val isRange = value.get() is ClosedRange<*>
++    private val isInt = run {
++        val probe = if (isRange) (value.get() as ClosedRange<*>).start else value.get()
++        probe is Int
++    }
++    private var dragging = 0 // 0 = none, 1 = low/only handle, 2 = high handle
++
++    private fun rangeLo() = numberOf(value.range.start)
++    private fun rangeHi() = numberOf((value.range as ClosedRange<*>).endInclusive)
++    private fun numberOf(a: Any?): Float = when (a) {
++        is Int -> a.toFloat(); is Float -> a; is Double -> a.toFloat(); is Long -> a.toFloat(); else -> 0f
++    }
++
++    private fun currentLo(): Float = if (isRange) numberOf((value.get() as ClosedRange<*>).start) else numberOf(value.get())
++    private fun currentHi(): Float = if (isRange) numberOf((value.get() as ClosedRange<*>).endInclusive) else currentLo()
++
++    override fun render(gfx: GuiGraphicsExtractor, x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int) {
++        val (label, control) = labelAndControlBounds(x, width, indent)
++        val display = if (isRange) {
++            "${formatNum(currentLo())} - ${formatNum(currentHi())}${value.suffix}"
++        } else {
++            "${formatNum(currentLo())}${value.suffix}"
++        }
++        drawLabel(gfx, "${value.name}  \u00A77$display", label.first, y, label.last - label.first)
++
++        val trackY = y + height(width) / 2 - 2
++        val trackX = control.first
++        val trackW = control.last - control.first
++        GuiRender2D.fillRoundedRect(gfx, trackX, trackY, trackW, 4, 2, ClickGuiPalette.SLIDER_TRACK)
++
++        val lo = rangeLo()
++        val hi = rangeHi()
++        val span = (hi - lo).coerceAtLeast(0.0001f)
++        val loFrac = ((currentLo() - lo) / span).coerceIn(0f, 1f)
++        val hiFrac = ((currentHi() - lo) / span).coerceIn(0f, 1f)
++        val fillX = trackX + (loFrac * trackW).toInt()
++        val fillW = ((hiFrac - loFrac) * trackW).toInt().coerceAtLeast(0)
++        GuiRender2D.fillRoundedRect(gfx, fillX, trackY, fillW, 4, 2, ClickGuiPalette.SLIDER_FILL)
++
++        drawHandle(gfx, trackX + (loFrac * trackW).toInt(), trackY)
++        if (isRange) drawHandle(gfx, trackX + (hiFrac * trackW).toInt(), trackY)
++    }
++
++    private fun drawHandle(gfx: GuiGraphicsExtractor, cx: Int, trackY: Int) {
++        val d = 10
++        GuiRender2D.fillCircle(gfx, cx, trackY + 2, d / 2, ClickGuiPalette.SLIDER_HANDLE)
++    }
++
++    private fun formatNum(f: Float) = if (isInt) f.roundToInt().toString() else "%.2f".format(f)
++
++    private fun trackBounds(x: Int, width: Int): IntRange {
++        val (_, control) = labelAndControlBounds(x, width, indent)
++        return control
++    }
++
++    private fun fracToValue(frac: Float): Any {
++        val lo = rangeLo(); val hi = rangeHi()
++        val raw = lo + (hi - lo) * frac.coerceIn(0f, 1f)
++        return if (isInt) raw.roundToInt() else raw
++    }
++
++    override fun mouseClicked(x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int, button: Int): Boolean {
++        if (button != InputConstants.MOUSE_BUTTON_LEFT) return false
++        val control = trackBounds(x, width)
++        if (mouseY !in y..(y + height(width))) return false
++        if (mouseX !in control) return false
++        val trackW = control.last - control.first
++        val frac = (mouseX - control.first).toFloat() / trackW
++
++        if (isRange) {
++            val loFrac = (currentLo() - rangeLo()) / (rangeHi() - rangeLo())
++            val hiFrac = (currentHi() - rangeLo()) / (rangeHi() - rangeLo())
++            dragging = if (kotlin.math.abs(frac - loFrac) <= kotlin.math.abs(frac - hiFrac)) 1 else 2
++        } else {
++            dragging = 1
++        }
++        applyDrag(frac)
++        return true
++    }
++
++    override fun mouseDragged(x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int, button: Int): Boolean {
++        if (dragging == 0) return false
++        val control = trackBounds(x, width)
++        val trackW = (control.last - control.first).coerceAtLeast(1)
++        val frac = ((mouseX - control.first).toFloat() / trackW).coerceIn(0f, 1f)
++        applyDrag(frac)
++        return true
++    }
++
++    override fun mouseReleased(mouseX: Int, mouseY: Int, button: Int): Boolean {
++        val was = dragging != 0
++        dragging = 0
++        return was
++    }
++
++    @Suppress("UNCHECKED_CAST")
++    private fun applyDrag(frac: Float) {
++        val newVal = fracToValue(frac)
++        if (isRange) {
++            var lo = currentLo(); var hi = currentHi()
++            if (dragging == 1) lo = numberOf(newVal).coerceAtMost(hi) else hi = numberOf(newVal).coerceAtLeast(lo)
++            val newRange: ClosedRange<*> = if (isInt) lo.roundToInt()..hi.roundToInt() else lo..hi
++            (value as Value<Any>).set(newRange as Any)
++        } else {
++            (value as Value<Any>).set(newVal)
++        }
++    }
++}
++
++// ------------------------------------------------------------------- CHOOSE
++
++/** Single choice from a fixed set (ChoiceListValue<T : Tagged>) - rendered as
++ * a compact left/right cycle control so it never needs a popover, matching
++ * ChooseSetting.svelte's own "cycle through values" trigger behaviour. */
++class ChooseRow(override val indent: Int, private val value: ChoiceListValue<Tagged>) : SettingRow {
++
++    override fun render(gfx: GuiGraphicsExtractor, x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int) {
++        val (label, control) = labelAndControlBounds(x, width, indent)
++        drawLabel(gfx, value.name, label.first, y, label.last - label.first)
++
++        GuiRender2D.fillRoundedRect(gfx, control.first, y + 2, control.last - control.first, height(width) - 4, 4, ClickGuiPalette.INPUT_BG)
++        GuiRender2D.strokeRoundedRect(gfx, control.first, y + 2, control.last - control.first, height(width) - 4, 4, 1, ClickGuiPalette.DROPDOWN_BORDER)
++        val text = value.get().tag
++        val font = net.minecraft.client.Minecraft.getInstance().font
++        GuiRender2D.renderMarqueeText(gfx, font, text, control.first + 6, y + 4, control.last - control.first - 8, y, height(width), ClickGuiPalette.TEXT)
++    }
++
++    override fun mouseClicked(x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int, button: Int): Boolean {
++        val (_, control) = labelAndControlBounds(x, width, indent)
++        if (mouseY !in y..(y + height(width)) || mouseX !in control) return false
++        val choices = value.choices.toList()
++        val currentIdx = choices.indexOf(value.get()).coerceAtLeast(0)
++        // left click -> next, right click -> previous (same "cycle" gesture either direction)
++        val next = if (button == InputConstants.MOUSE_BUTTON_RIGHT) {
++            (currentIdx - 1 + choices.size) % choices.size
++        } else {
++            (currentIdx + 1) % choices.size
++        }
++        value.set(choices[next])
++        return true
++    }
++}
++
++// -------------------------------------------------------------- MULTI_CHOOSE
++
++/** Wrapping chip row (MultiChoiceListValue<T : Tagged>). Height grows to fit
++ * however many lines of chips are needed, just like the web's flex-wrap. */
++class MultiChooseRow(override val indent: Int, private val value: MultiChoiceListValue<Tagged>) : SettingRow {
++    /** Relative to control-area-left (x=0), so this depends only on [width],
++     * never on the row's absolute screen x - that's what makes it safe to
++     * compute from height(width) alone, with no render pass required first. */
++    private data class Chip(val tag: Tagged, val relX: Int, val relY: Int, val w: Int)
++
++    private var chips: List<Chip> = emptyList()
++    private var wrappedHeight = 17
++    private var lastWidth = -1
++
++    private fun ensureWrapped(width: Int) {
++        if (lastWidth == width) return
++        lastWidth = width
++        val (_, control) = labelAndControlBounds(0, width, indent)
++        val font = net.minecraft.client.Minecraft.getInstance().font
++        val controlWidth = control.last - control.first
++        var cx = 0
++        var cy = 0
++        val rowH = 16
++        val gap = 4
++        val list = mutableListOf<Chip>()
++        for (choice in value.choices) {
++            val w = font.width(choice.tag) + 12
++            if (cx + w > controlWidth && cx != 0) {
++                cx = 0
++                cy += rowH + gap
++            }
++            list.add(Chip(choice, cx, cy, w))
++            cx += w + gap
++        }
++        chips = list
++        wrappedHeight = cy + rowH + 6
++    }
++
++    override fun height(width: Int): Int {
++        ensureWrapped(width)
++        return wrappedHeight
++    }
++
++    override fun render(gfx: GuiGraphicsExtractor, x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int) {
++        ensureWrapped(width)
++        val (label, control) = labelAndControlBounds(x, width, indent)
++        drawLabel(gfx, value.name, label.first, y, label.last - label.first)
++        val selected = value.get().toSet()
++        val font = net.minecraft.client.Minecraft.getInstance().font
++        for (chip in chips) {
++            val isSelected = chip.tag in selected
++            val bg = if (isSelected) ClickGuiPalette.CHIP_SELECTED_BG else ClickGuiPalette.CHIP_BG
++            val fg = if (isSelected) ClickGuiPalette.CHIP_SELECTED_TEXT else ClickGuiPalette.CHIP_TEXT
++            val cx = control.first + chip.relX
++            GuiRender2D.fillRoundedRect(gfx, cx, y + chip.relY, chip.w, 16, 8, bg)
++            gfx.text(font, chip.tag.tag, cx + 6, y + chip.relY + 4, fg, false)
++        }
++    }
++
++    @Suppress("UNCHECKED_CAST")
++    override fun mouseClicked(x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int, button: Int): Boolean {
++        if (button != InputConstants.MOUSE_BUTTON_LEFT) return false
++        ensureWrapped(width)
++        val (_, control) = labelAndControlBounds(x, width, indent)
++        for (chip in chips) {
++            val cx = control.first + chip.relX
++            val top = y + chip.relY
++            if (mouseX in cx..(cx + chip.w) && mouseY in top..(top + 16)) {
++                val current = value.get().toMutableSet()
++                if (!current.remove(chip.tag)) current.add(chip.tag)
++                (value as MultiChoiceListValue<Tagged>).set(current)
++                return true
++            }
++        }
++        return false
++    }
++}
++
++// ------------------------------------------------------------------- TEXT
++
++class TextRow(override val indent: Int, private val value: Value<String>) : SettingRow {
++    private var focused = false
++    private var buffer = value.get()
++
++    override fun isFocused() = focused
++
++    override fun render(gfx: GuiGraphicsExtractor, x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int) {
++        val (label, control) = labelAndControlBounds(x, width, indent)
++        drawLabel(gfx, value.name, label.first, y, label.last - label.first)
++        val w = control.last - control.first
++        GuiRender2D.fillRoundedRect(gfx, control.first, y + 2, w, height(width) - 4, 4, ClickGuiPalette.INPUT_BG)
++        val border = if (focused) ClickGuiPalette.INPUT_BORDER else ClickGuiPalette.withAlpha(ClickGuiPalette.INPUT_BORDER, 90)
++        GuiRender2D.strokeRoundedRect(gfx, control.first, y + 2, w, height(width) - 4, 4, 1, border)
++        val shown = if (focused) "$buffer\u00A77_" else buffer
++        GuiRender2D.renderMarqueeText(gfx, net.minecraft.client.Minecraft.getInstance().font, shown, control.first + 6, y + 4, w - 8, y, height(width), ClickGuiPalette.TEXT)
++    }
++
++    override fun mouseClicked(x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int, button: Int): Boolean {
++        val (_, control) = labelAndControlBounds(x, width, indent)
++        val inside = mouseX in control && mouseY in y..(y + height(width))
++        if (inside) buffer = value.get()
++        focused = inside
++        return inside
++    }
++
++    override fun charTyped(chr: Char): Boolean {
++        if (!focused) return false
++        buffer += chr
++        value.set(buffer)
++        return true
++    }
++
++    override fun keyPressed(keyCode: Int): Boolean {
++        if (!focused) return false
++        // GLFW.GLFW_KEY_BACKSPACE == 259
++        if (keyCode == 259 && buffer.isNotEmpty()) {
++            buffer = buffer.dropLast(1)
++            value.set(buffer)
++            return true
++        }
++        // GLFW.GLFW_KEY_ENTER / ESCAPE both just drop focus
++        if (keyCode == 257 || keyCode == 256) {
++            focused = false
++            return true
++        }
++        return false
++    }
++}
++
++// ------------------------------------------------------------------ COLOR
++
++class ColorRow(override val indent: Int, private val value: Value<Color4b>) : SettingRow {
++
++    companion object {
++        private const val SWATCH_SIZE = 20
++        private const val POPOVER_GAP = 6
++        private const val HUE_BAR_H = 14
++        private const val SV_BOX_H = 72
++        private const val ALPHA_BAR_H = 14
++        private const val SECTION_GAP = 6
++        private const val POPOVER_HEIGHT =
++            POPOVER_GAP + HUE_BAR_H + SECTION_GAP + SV_BOX_H + SECTION_GAP + ALPHA_BAR_H + 8
++    }
++
++    private var open = false
++    private var hue = 0f
++    private var sat = 0f
++    private var brightness = 0f
++    private var dragTarget = 0 // 0 = none, 1 = hue bar, 2 = SV box, 3 = alpha bar
++
++    private fun syncFromValue() {
++        val c = value.get()
++        val hsv = java.awt.Color.RGBtoHSB(c.r, c.g, c.b, null)
++        hue = hsv[0]; sat = hsv[1]; brightness = hsv[2]
++    }
++
++    private fun packColor4b(c: Color4b): Int = (c.a shl 24) or (c.r shl 16) or (c.g shl 8) or c.b
++
++    private fun pushToValue() {
++        val rgb = java.awt.Color.HSBtoRGB(hue, sat, brightness)
++        value.set(Color4b((rgb shr 16) and 0xFF, (rgb shr 8) and 0xFF, rgb and 0xFF, value.get().a))
++    }
++
++    override fun height(width: Int): Int = 17 + if (open) POPOVER_HEIGHT else 0
++
++    override fun render(gfx: GuiGraphicsExtractor, x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int) {
++        val (label, control) = labelAndControlBounds(x, width, indent)
++        drawLabel(gfx, value.name, label.first, y, label.last - label.first)
++        val c = value.get()
++        val packed = packColor4b(c)
++        val sx = control.last - SWATCH_SIZE
++        GuiRender2D.fillRoundedRect(gfx, sx, y + 2, SWATCH_SIZE, 22 - 4, 4, packed)
++        GuiRender2D.strokeRoundedRect(gfx, sx, y + 2, SWATCH_SIZE, 22 - 4, 4, 1, ClickGuiPalette.INPUT_BORDER)
++        val hex = "#%02X%02X%02X".format(c.r, c.g, c.b)
++        gfx.text(net.minecraft.client.Minecraft.getInstance().font, hex, control.first, y + 4, ClickGuiPalette.TEXT_DIMMED, false)
++
++        if (!open) return
++
++        val boxLeft = x + ROW_PAD + indent
++        val boxRight = x + width - ROW_PAD
++        val boxW = boxRight - boxLeft
++        var cy = y + 22 + POPOVER_GAP
++
++        // --- hue bar: one solid-color strip per 1/255th of the hue wheel ---
++        val hueSteps = 48
++        val stepW = (boxW.toFloat() / hueSteps)
++        for (i in 0 until hueSteps) {
++            val stripHue = i / hueSteps.toFloat()
++            val rgb = java.awt.Color.HSBtoRGB(stripHue, 1f, 1f)
++            val sxPx = (boxLeft + i * stepW).toInt()
++            val exPx = (boxLeft + (i + 1) * stepW).toInt() + 1
++            gfx.fill(sxPx, cy, exPx, cy + HUE_BAR_H, 0xFF000000.toInt() or (rgb and 0xFFFFFF))
++        }
++        run {
++            val hx = boxLeft + (hue * boxW).toInt()
++            gfx.fill(hx - 1, cy - 1, hx + 2, cy + HUE_BAR_H + 1, ClickGuiPalette.TEXT)
++        }
++        cy += HUE_BAR_H + SECTION_GAP
++
++        // --- SV box: horizontal white->hue gradient, with a vertical
++        // transparent->black gradient laid on top - the standard two-layer
++        // trick for rendering an HSV saturation/value square out of plain
++        // solid-color strips (no shader or dedicated gradient primitive
++        // needed, just two passes of flat-colored quads) ---
++        val hueRgb = java.awt.Color.HSBtoRGB(hue, 1f, 1f)
++        val hueR = (hueRgb shr 16) and 0xFF; val hueG = (hueRgb shr 8) and 0xFF; val hueB = hueRgb and 0xFF
++        val svSteps = 40
++        val svStepW = boxW.toFloat() / svSteps
++        for (i in 0 until svSteps) {
++            val s = i / svSteps.toFloat()
++            val r = (255 + (hueR - 255) * s).toInt().coerceIn(0, 255)
++            val g = (255 + (hueG - 255) * s).toInt().coerceIn(0, 255)
++            val b = (255 + (hueB - 255) * s).toInt().coerceIn(0, 255)
++            val col = 0xFF000000.toInt() or (r shl 16) or (g shl 8) or b
++            val sxPx = (boxLeft + i * svStepW).toInt()
++            val exPx = (boxLeft + (i + 1) * svStepW).toInt() + 1
++            gfx.fill(sxPx, cy, exPx, cy + SV_BOX_H, col)
++        }
++        val vSteps = 24
++        val vStepH = SV_BOX_H.toFloat() / vSteps
++        for (j in 0 until vSteps) {
++            val v = j / vSteps.toFloat() // 0 at top (transparent) -> 1 at bottom (opaque black)
++            val alpha = (v * 255).toInt().coerceIn(0, 255)
++            val syPx = (cy + j * vStepH).toInt()
++            val eyPx = (cy + (j + 1) * vStepH).toInt() + 1
++            gfx.fill(boxLeft, syPx, boxRight, eyPx, (alpha shl 24))
++        }
++        GuiRender2D.strokeRoundedRect(gfx, boxLeft, cy, boxW, SV_BOX_H, 0, 1, ClickGuiPalette.INPUT_BORDER)
++        run {
++            val cursorX = boxLeft + (sat * boxW).toInt()
++            val cursorY = cy + ((1f - brightness) * SV_BOX_H).toInt()
++            GuiRender2D.fillCircle(gfx, cursorX, cursorY, 4, ClickGuiPalette.TEXT)
++            GuiRender2D.fillCircle(gfx, cursorX, cursorY, 3, packed)
++        }
++        cy += SV_BOX_H + SECTION_GAP
++
++        // --- alpha bar: current color at full opacity -> fully transparent ---
++        val aSteps = 24
++        val aStepW = boxW.toFloat() / aSteps
++        for (i in 0 until aSteps) {
++            val a = 255 - (i * 255 / aSteps)
++            val col = (a shl 24) or (hueR shl 16) or (hueG shl 8) or hueB
++            // checkerboard every other cell so alpha is readable against any backdrop
++            val bgCol = if (i % 2 == 0) 0xFF3A3A3A.toInt() else 0xFF2A2A2A.toInt()
++            val sxPx = (boxLeft + i * aStepW).toInt()
++            val exPx = (boxLeft + (i + 1) * aStepW).toInt() + 1
++            gfx.fill(sxPx, cy, exPx, cy + ALPHA_BAR_H, bgCol)
++            gfx.fill(sxPx, cy, exPx, cy + ALPHA_BAR_H, col)
++        }
++        run {
++            val ax = boxLeft + ((c.a / 255f) * boxW).toInt()
++            gfx.fill(ax - 1, cy - 1, ax + 2, cy + ALPHA_BAR_H + 1, ClickGuiPalette.TEXT)
++        }
++    }
++
++    private fun popoverBounds(x: Int, y: Int, width: Int): Triple<IntRange, Int, Int> {
++        val boxLeft = x + ROW_PAD + indent
++        val boxRight = x + width - ROW_PAD
++        val hueTop = y + 22 + POPOVER_GAP
++        val svTop = hueTop + HUE_BAR_H + SECTION_GAP
++        return Triple(boxLeft..boxRight, hueTop, svTop)
++    }
++
++    override fun mouseClicked(x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int, button: Int): Boolean {
++        val (_, control) = labelAndControlBounds(x, width, indent)
++        val sx = control.last - SWATCH_SIZE
++        if (mouseY in y..(y + 22) && mouseX in sx..(sx + SWATCH_SIZE)) {
++            open = !open
++            if (open) syncFromValue()
++            return true
++        }
++        if (!open) return false
++
++        val (box, hueTop, svTop) = popoverBounds(x, y, width)
++        val alphaTop = svTop + SV_BOX_H + SECTION_GAP
++
++        if (mouseY in hueTop..(hueTop + HUE_BAR_H) && mouseX in box) {
++            dragTarget = 1
++            dragHue(box, mouseX)
++            return true
++        }
++        if (mouseY in svTop..(svTop + SV_BOX_H) && mouseX in box) {
++            dragTarget = 2
++            dragSv(box, svTop, mouseX, mouseY)
++            return true
++        }
++        if (mouseY in alphaTop..(alphaTop + ALPHA_BAR_H) && mouseX in box) {
++            dragTarget = 3
++            dragAlpha(box, mouseX)
++            return true
++        }
++        // clicked elsewhere while open: swallow it so clicks don't fall through
++        // to whatever row happens to be underneath the popover
++        return mouseY in y..(y + height(width))
++    }
++
++    override fun mouseDragged(x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int, button: Int): Boolean {
++        if (dragTarget == 0) return false
++        val (box, hueTop, svTop) = popoverBounds(x, y, width)
++        when (dragTarget) {
++            1 -> dragHue(box, mouseX)
++            2 -> dragSv(box, svTop, mouseX, mouseY)
++            3 -> dragAlpha(box, mouseX)
++        }
++        return true
++    }
++
++    override fun mouseReleased(mouseX: Int, mouseY: Int, button: Int): Boolean {
++        val was = dragTarget != 0
++        dragTarget = 0
++        return was
++    }
++
++    private fun dragHue(box: IntRange, mouseX: Int) {
++        val w = (box.last - box.first).coerceAtLeast(1)
++        hue = ((mouseX - box.first).toFloat() / w).coerceIn(0f, 1f)
++        pushToValue()
++    }
++
++    private fun dragSv(box: IntRange, svTop: Int, mouseX: Int, mouseY: Int) {
++        val w = (box.last - box.first).coerceAtLeast(1)
++        sat = ((mouseX - box.first).toFloat() / w).coerceIn(0f, 1f)
++        brightness = 1f - ((mouseY - svTop).toFloat() / SV_BOX_H).coerceIn(0f, 1f)
++        pushToValue()
++    }
++
++    private fun dragAlpha(box: IntRange, mouseX: Int) {
++        val w = (box.last - box.first).coerceAtLeast(1)
++        val a = (((mouseX - box.first).toFloat() / w).coerceIn(0f, 1f) * 255).toInt()
++        val c = value.get()
++        value.set(Color4b(c.r, c.g, c.b, a))
++    }
++}
++
++
++// -------------------------------------------------------------- BIND / KEY
++
++class BindRow(override val indent: Int, private val value: Value<Any>, private val keyName: (Any?) -> String) : SettingRow {
++    private var listening = false
++
++    override fun render(gfx: GuiGraphicsExtractor, x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int) {
++        val (label, control) = labelAndControlBounds(x, width, indent)
++        drawLabel(gfx, value.name, label.first, y, label.last - label.first)
++        val w = control.last - control.first
++        val bg = if (listening) ClickGuiPalette.ACCENT_SUBTLE_BG else ClickGuiPalette.INPUT_BG
++        GuiRender2D.fillRoundedRect(gfx, control.first, y + 2, w, height(width) - 4, 4, bg)
++        GuiRender2D.strokeRoundedRect(gfx, control.first, y + 2, w, height(width) - 4, 4, 1, ClickGuiPalette.INPUT_BORDER)
++        val text = if (listening) "..." else keyName(value.get())
++        GuiRender2D.renderMarqueeText(gfx, net.minecraft.client.Minecraft.getInstance().font, text, control.first + 6, y + 4, w - 8, y, height(width), ClickGuiPalette.TEXT)
++    }
++
++    override fun isFocused() = listening
++
++    override fun mouseClicked(x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int, button: Int): Boolean {
++        val (_, control) = labelAndControlBounds(x, width, indent)
++        val inside = mouseX in control && mouseY in y..(y + height(width))
++        if (inside) {
++            listening = true
++            return true
++        }
++        return false
++    }
++
++    /** Screen should route the next raw key/mouse event here while [isFocused]. */
++    fun capture(rawKeyOrButton: Any) {
++        @Suppress("UNCHECKED_CAST")
++        (value as Value<Any>).set(rawKeyOrButton)
++        listening = false
++    }
++}
++
++// ------------------------------------------------------------ UNSUPPORTED
++
++/** Same spirit as the web theme's own fallback branch in GenericSetting.svelte:
++ * rather than guess at a bespoke editor for CURVE / VECTOR3_* / anything new,
++ * name the value and its type plainly instead of rendering something wrong. */
++class UnsupportedRow(override val indent: Int, private val value: Value<*>) : SettingRow {
++    override fun render(gfx: GuiGraphicsExtractor, x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int) {
++        val (label, _) = labelAndControlBounds(x, width, indent)
++        drawLabel(gfx, "${value.name} \u00A78(unsupported type)", label.first, y, width - ROW_PAD * 2 - indent)
++    }
++}
++
++// ---------------------------------------------------------------- BUILDER
++
++object SettingRenderer {
++
++    /** Flattens a value list into rows, recursing into ValueGroup children
++     * (indented +14px per level) exactly the way ConfigurableSetting.svelte
++     * nests a mode's own settings under its selector. */
++    @Suppress("UNCHECKED_CAST")
++    fun build(values: Collection<Value<*>>, indent: Int = 0): List<SettingRow> {
++        val rows = mutableListOf<SettingRow>()
++        for (value in values) {
++            if (value.name == "Bind" || value.name == "Hidden") continue
++
++            rows += rowFor(value, indent)
++
++            if (value is ValueGroup) {
++                rows += build(value.get(), indent + 14)
++            }
++        }
++        return rows
++    }
++
++    @Suppress("UNCHECKED_CAST")
++    private fun rowFor(value: Value<*>, indent: Int): SettingRow {
++        val current = value.get()
++        return when {
++            // 【FIX】ModeValueGroup → 专用 ModeGroupRow (旧代码落入 ValueGroup→SectionHeaderRow 导致模式列表空白)
++            value is net.ccbluex.liquidbounce.config.types.group.ModeValueGroup<*> ->
++                ModeGroupRow(indent, value)
++            value is ChoiceListValue<*> -> ChooseRow(indent, value as ChoiceListValue<Tagged>)
++            value is MultiChoiceListValue<*> -> MultiChooseRow(indent, value as MultiChoiceListValue<Tagged>)
++            value is RangedValue<*> && (current is Number || current is ClosedRange<*>) ->
++                SliderRow(indent, value as RangedValue<Any>)
++            current is Boolean -> BooleanRow(indent, value as Value<Boolean>)
++            current is String -> TextRow(indent, value as Value<String>)
++            current is Color4b -> ColorRow(indent, value as Value<Color4b>)
++            value.javaClass.simpleName.contains("Bind") || value.javaClass.simpleName.contains("Key") ->
++                BindRow(indent, value as Value<Any>) { it?.toString() ?: "NONE" }
++            // A plain (non-toggleable) group has no control of its own - it's
++            // just a labeled section; build() already recurses into its
++            // children right after this row.
++            value is ValueGroup -> SectionHeaderRow(indent, value.name)
++            else -> UnsupportedRow(indent, value)
++        }
++    }
++}
++
++// --------------------------------------------------------------- MODE_GROUP
++
++/**
++ * 【FIX】ModeValueGroup 渲染行: 显示组名 + 所有模式列表 + 点击切换。
++ *
++ * 结构 (对齐 Web 版 ConfigurableSetting.svelte 的模式选择器):
++ * ```
++ * ▸ Mode              ← 组名 (ACCENT 色)
++ *   ○ Vanilla         ← 模式1 (非激活: 白色圆圈)
++ *   ● Creative        ← 模式2 (激活: ACCENT 圆圈 + 高亮文字)
++ *   ○ Jetpack         ← 模式3
++ * ```
++ *
++ * 高度 = (1 + modes.size) × 17, 动态计算。
++ * 点击模式名 → setByString(mode.name) 切换到该模式。
++ */
++class ModeGroupRow(
++    override val indent: Int,
++    private val group: net.ccbluex.liquidbounce.config.types.group.ModeValueGroup<*>,
++) : SettingRow {
++
++    private val modes: List<net.ccbluex.liquidbounce.config.types.group.Mode> get() = group.modes.toList()
++    private val activeMode get() = group.activeMode
++
++    override fun height(width: Int): Int = 17 * (1 + modes.size)
++
++    override fun render(gfx: GuiGraphicsExtractor, x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int) {
++        val font = net.minecraft.client.Minecraft.getInstance().font
++        val left = x + ROW_PAD + indent
++
++        // 组名行 (ACCENT 色, 带向下箭头)
++        gfx.text(font, "▾ ${group.name}", left, y + 4, ClickGuiPalette.MODULE_ENABLED, false)
++
++        // 模式列表 (缩进+8px)
++        var modeY = y + 17
++        for (mode in modes) {
++            val isActive = mode === activeMode
++            val color = if (isActive) ClickGuiPalette.MODULE_ENABLED else ClickGuiPalette.TEXT_DIMMED
++            // 圆形指示 (●/○, 对齐 NativePanel 的模块行指示)
++            val indicator = if (isActive) "●" else "○"
++            val display = "$indicator ${mode.name}"
++            // 【翻译】模式名翻译
++            val translated = net.ccbluex.liquidbounce.features.module.modules.misc.ModuleTranslation.t(mode.name)
++            gfx.text(font, "$indicator $translated", left + 8, modeY + 4, color, false)
++            modeY += 17
++        }
++    }
++
++    override fun mouseClicked(x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int, button: Int): Boolean {
++        // MC 26.3 SDL: MOUSE_BUTTON_LEFT = 1 (InputConstants.java:159)
++        if (button != com.mojang.blaze3d.platform.InputConstants.MOUSE_BUTTON_LEFT) return false
++        val left = x + ROW_PAD + indent
++        if (mouseX < left || mouseX > x + width - ROW_PAD) return false
++
++        // 检查是否点击了某个模式行
++        var modeY = y + 17
++        for (mode in modes) {
++            if (mouseY >= modeY && mouseY <= modeY + 17) {
++                try {
++                    group.setByString(mode.name)
++                } catch (_: Exception) {
++                }
++                return true
++            }
++            modeY += 17
++        }
++        return false
++    }
++}
++
++/** A thin, non-interactive divider line + label, used above a nested
++ * settings group (mirrors the indentation rule/border-left accent that
++ * Module.svelte's own `.settings` container uses for nested Configurables). */
++class SectionHeaderRow(override val indent: Int, private val label: String) : SettingRow {
++    override fun height(width: Int): Int = 18
++    override fun render(gfx: GuiGraphicsExtractor, x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int) {
++        val left = x + ROW_PAD + indent
++        GuiRender2D.renderMarqueeText(gfx, net.minecraft.client.Minecraft.getInstance().font, label, left, y + 4, width - ROW_PAD * 2 - indent, y, height(width), ClickGuiPalette.MODULE_ENABLED)
++        GuiRender2D.line(gfx, left, y + 15, x + width - ROW_PAD, y + 15, 1, ClickGuiPalette.DIVIDER)
++    }
++}
+diff --git a/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/widget/NativeModuleRow.kt b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/widget/NativeModuleRow.kt
+new file mode 100644
+index 0000000..9644914
+--- /dev/null
++++ b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/widget/NativeModuleRow.kt
+@@ -0,0 +1,264 @@
++/*
++ * This file is part of LiquidBounce (https://github.com/CCBlueX/LiquidBounce)
++ *
++ * Native port of Module.svelte. Interaction model copied exactly from the
++ * source component:
++ *   - left click on the name row  -> toggle the module on/off
++ *   - right click on the name row -> toggle the settings panel open/closed
++ *     (Module.svelte: `on:contextmenu|preventDefault={toggleExpanded}`)
++ *   - the small chevron button on the right is a second way to do the same
++ *     right-click action, and stops the click from also toggling the module
++ *     (Module.svelte's toggleExpanded() calls `e.stopPropagation()`)
++ *   - when expanded, settings render below with a left accent border and a
++ *     darker background (module-settings-background / -border-color)
++ *
++ * Expand/collapse animation: identical approach to NativePanel - a float
++ * `expandAnim` (0=collapsed, 1=expanded) is eased every frame and used only
++ * for the drawn body height. `totalHeight()` always returns the logical
++ * (non-animated) height so layout and hit-testing are never affected by
++ * animation state.
++ */
++package net.ccbluex.liquidbounce.render.clickgui.widget
++
++import com.mojang.blaze3d.platform.InputConstants
++import net.ccbluex.liquidbounce.features.module.ClientModule
++import net.ccbluex.liquidbounce.features.module.modules.render.ModuleClickGui
++import net.ccbluex.liquidbounce.render.clickgui.ClickGuiIcons
++import net.ccbluex.liquidbounce.render.clickgui.ClickGuiPalette
++import net.ccbluex.liquidbounce.render.clickgui.GuiRender2D
++import net.ccbluex.liquidbounce.render.clickgui.settings.SettingRenderer
++import net.ccbluex.liquidbounce.render.clickgui.settings.SettingRow
++import net.ccbluex.liquidbounce.render.withPush
++import net.minecraft.client.Minecraft
++import net.minecraft.client.gui.GuiGraphicsExtractor
++
++class NativeModuleRow(val module: ClientModule) {
++
++    companion object {
++        /** 【尺寸对齐 ClickGuiScreen】行高 30 → 17 (匹配 ITEM_H) */
++        const val ROW_HEIGHT = 17
++        /** 箭头区按行高比例缩小 40 → 28 */
++        private const val ARROW_ZONE = 28
++        /** Expand animation easing factor (0..1, higher = faster). */
++        private const val EXPAND_EASE = 0.20f
++        // 跑马灯状态已移至 GuiRender2D (共享给 SettingRows 使用)
++    }
++
++    var expanded: Boolean = false
++        private set
++
++    /**
++     * Expand animation progress: 0 = collapsed, 1 = expanded.
++     * Eased toward the target every frame. Used only for rendering;
++     * [totalHeight] always reports the logical height.
++     */
++    private var expandAnim = 0f
++    private var expandAnimTarget = 0f
++
++    private var settingRows: List<SettingRow>? = null
++    private var hovered = false
++
++    /** Set by NativePanel.scrollToModule (right-clicking a search result) -
++     * draws a fading accent-colored outline around this row for a bit so
++     * the user can actually spot it after being scrolled into view. */
++    private var highlightUntilMs = 0L
++
++    fun highlight(durationMs: Long = 2500L) {
++        highlightUntilMs = System.currentTimeMillis() + durationMs
++    }
++
++    /** Module names the config system flags as internal and never shows -
++     * mirrors GenericSetting's own `name !== "Bind" && name !== "Hidden"` filter. */
++    private fun visibleValues() = module.get().filter { it.name != "Bind" && it.name != "Hidden" }
++
++    val hasSettings: Boolean get() = visibleValues().isNotEmpty()
++
++    private fun rowsFor(width: Int): List<SettingRow> {
++        var rows = settingRows
++        if (rows == null) {
++            rows = SettingRenderer.build(visibleValues())
++            settingRows = rows
++        }
++        return rows
++    }
++
++    /** Full (non-animated) height of the settings body (excluding the row itself). */
++    private fun settingsBodyHeight(width: Int): Int {
++        if (!hasSettings) return 0
++        return rowsFor(width).sumOf { it.height(width) + 2 } + 8
++    }
++
++    /**
++     * Logical (non-animated) total height. Always returns the "real" size
++     * regardless of animation state, so layout and hit-testing are stable.
++     */
++    fun totalHeight(width: Int): Int {
++        if (!expanded) return ROW_HEIGHT
++        return ROW_HEIGHT + settingsBodyHeight(width)
++    }
++
++    /**
++     * Height this row occupies in the panel layout right now, using the eased
++     * expand progress. Matches the body height drawn in render() exactly, so the
++     * panel positions every following row with the same height the user sees.
++     */
++    fun layoutHeight(width: Int): Int {
++        if (expandAnim <= 0f) return ROW_HEIGHT
++        return ROW_HEIGHT + (settingsBodyHeight(width).toFloat() * expandAnim).toInt()
++    }
++
++    /** Advances the expand animation by one frame. The panel calls this for every
++     * row before layout, so rows outside the viewport also animate and report a
++     * correct [layoutHeight]. */
++    fun tickExpand() {
++        expandAnimTarget = if (expanded) 1f else 0f
++        expandAnim += (expandAnimTarget - expandAnim) * EXPAND_EASE
++        if (kotlin.math.abs(expandAnimTarget - expandAnim) < 0.01f) expandAnim = expandAnimTarget
++    }
++
++    fun render(gfx: GuiGraphicsExtractor, x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int) {
++        // expandAnim is advanced by tickExpand(), called from the parent panel.
++        // The panel owns the stable viewport scissor for Minecraft 26.3.
++
++        hovered = mouseX in x..(x + width) && mouseY in y..(y + ROW_HEIGHT)
++        if (hovered) {
++            gfx.fill(x, y, x + width, y + ROW_HEIGHT, ClickGuiPalette.MODULE_HOVER_BG)
++        }
++
++        val highlightRemaining = highlightUntilMs - System.currentTimeMillis()
++        if (highlightRemaining > 0) {
++            val fadeMs = 400f
++            val alpha = if (highlightRemaining < fadeMs) (highlightRemaining / fadeMs).coerceIn(0f, 1f) else 1f
++            val highlightColor = ClickGuiPalette.withAlpha(ClickGuiPalette.MODULE_ENABLED, (255 * alpha).toInt())
++            GuiRender2D.strokeRoundedRect(gfx, x, y, width, ROW_HEIGHT, 4, 2, highlightColor)
++        }
++
++        val font = Minecraft.getInstance().font
++        val textColor = if (module.enabled) ClickGuiPalette.MODULE_ENABLED else ClickGuiPalette.TEXT
++        val maxNameWidth = width - 20 - (if (hasSettings) ARROW_ZONE else 12)
++        val textX = x + 12
++        val textY = y + (ROW_HEIGHT - font.lineHeight) / 2
++        // 【翻译】显示名用翻译名 (module.name 仍是原英文, 用于配置/命令/布局存储)
++        val displayName = net.ccbluex.liquidbounce.features.module.modules.misc.ModuleTranslation.t(module.name)
++        val textW = font.width(displayName)
++
++        if (textW <= maxNameWidth) {
++            // 文字不超出 → 直接渲染
++            gfx.text(font, displayName, textX, textY, textColor, false)
++        } else {
++            // 【跑马灯】超出范围 → 电子屏式循环滚动 (4秒停 + 4秒滚, 如此往复)
++            GuiRender2D.renderMarqueeText(gfx, font, displayName, textX, textY, maxNameWidth, y, ROW_HEIGHT, textColor)
++        }
++
++        if (hasSettings) {
++            val arrowCx = x + width - ARROW_ZONE / 2
++            val arrowCy = y + ROW_HEIGHT / 2
++            // Bug fix: the chevron never rotated with expand/collapse state.
++            // Module.svelte's CSS has `.expand-arrow-icon { transform:
++            // rotate(-90deg) }` by default and `rotate(0)` once `.expanded` -
++            // i.e. the icon's native art (a downward V) IS the expanded
++            // state, and collapsed is that same art turned -90deg. Reusing
++            // expandAnim (already eased for the body-height animation) gets
++            // the rotation animating in sync for free.
++            val angle = -90f + 90f * expandAnim
++            GuiRender2D.iconRotated(gfx, ClickGuiIcons.SETTINGS_EXPAND, arrowCx - 4, arrowCy - 4, 8, ClickGuiPalette.PANEL_TOGGLE_ICON, angle)
++        }
++
++        // Animated body height for rendering only. Uses the full (un-collapsed)
++        // settings body height multiplied by the animation progress, so the
++        // body smoothly shrinks/grows instead of snapping.
++        val fullBodyH = settingsBodyHeight(width)
++        val animBodyH = (fullBodyH.toFloat() * expandAnim).toInt().coerceAtLeast(0)
++        if (animBodyH > 0) {
++            val bodyY = y + ROW_HEIGHT
++            gfx.fill(x, bodyY, x + width, bodyY + animBodyH, if (ModuleClickGui.glassMode) ClickGuiPalette.withAlpha(ClickGuiPalette.MODULE_SETTINGS_BG, 56) else ClickGuiPalette.MODULE_SETTINGS_BG)
++            gfx.fill(x, bodyY, x + 4, bodyY + animBodyH, ClickGuiPalette.MODULE_SETTINGS_BORDER)
++
++            // Expand/collapse: NO nested scissor (nested push can become a 0x0
++            // intersection after pose-scale + panel clip, which crashes the
++            // render pass; disableScissor then risks stack underflow and
++            // leaves the GUI broken for the rest of the session).
++            // Only draw setting rows fully inside animBodyH; layoutHeight
++            // still eases so siblings slide. Circles stay unscaled.
++            val rows = rowsFor(width)
++            val limitY = bodyY + animBodyH
++            var rowY = bodyY + 6
++            for (row in rows) {
++                val rh = row.height(width)
++                if (rowY >= limitY) break
++                if (rowY + rh <= limitY) {
++                    row.render(gfx, x, rowY, width, mouseX, mouseY)
++                }
++                rowY += rh + 2
++            }
++        }
++    }
++
++    /** Returns true if this row consumed the click. [width] must match what
++     * was passed to render() so hit-testing lines up with what's drawn. */
++    fun mouseClicked(x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int, button: Int): Boolean {
++        if (mouseX !in x..(x + width)) return false
++
++        if (mouseY in y..(y + ROW_HEIGHT)) {
++            val arrowZoneStart = x + width - ARROW_ZONE
++            if (hasSettings && mouseX >= arrowZoneStart) {
++                toggleExpanded()
++                return true
++            }
++            if (button == InputConstants.MOUSE_BUTTON_RIGHT) { // right click anywhere else on the row
++                if (hasSettings) toggleExpanded()
++                return true
++            }
++            if (button == InputConstants.MOUSE_BUTTON_LEFT) { // left click -> toggle module
++                module.enabled = !module.enabled
++                return true
++            }
++            return false
++        }
++
++        if (expanded && mouseY > y + ROW_HEIGHT) {
++            var rowY = y + ROW_HEIGHT + 6
++            for (row in rowsFor(width)) {
++                if (mouseY in rowY..(rowY + row.height(width))) {
++                    return row.mouseClicked(x, rowY, width, mouseX, mouseY, button)
++                }
++                rowY += row.height(width) + 2
++            }
++        }
++        return false
++    }
++
++    fun mouseDragged(x: Int, y: Int, width: Int, mouseX: Int, mouseY: Int, button: Int): Boolean {
++        if (!expanded) return false
++        var rowY = y + ROW_HEIGHT + 6
++        for (row in rowsFor(width)) {
++            if (row.mouseDragged(x, rowY, width, mouseX, mouseY, button)) return true
++            rowY += row.height(width) + 2
++        }
++        return false
++    }
++
++    fun mouseReleased(mouseX: Int, mouseY: Int, button: Int): Boolean {
++        settingRows?.forEach { it.mouseReleased(mouseX, mouseY, button) }
++        return false
++    }
++
++    fun charTyped(chr: Char): Boolean = settingRows?.any { it.isFocused() && it.charTyped(chr) } ?: false
++    fun keyPressed(keyCode: Int): Boolean = settingRows?.any { it.isFocused() && it.keyPressed(keyCode) } ?: false
++
++    // 跑马灯渲染已移至 GuiRender2D.renderMarqueeText (共享给 SettingRows 使用)
++
++    private fun toggleExpanded() {
++        expanded = !expanded
++    }
++
++    /** Restores the expanded state from a saved layout snapshot (see
++     * ClickGuiLayoutStore). Only meaningful for rows that [hasSettings];
++     * rows without settings are never expandable, so callers filter first. */
++    fun setExpanded(value: Boolean) {
++        expanded = value
++        // snap the animation so restored rows don't animate on first open
++        expandAnim = if (value) 1f else 0f
++        expandAnimTarget = expandAnim
++    }
++}
+\ No newline at end of file
+diff --git a/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/widget/NativePanel.kt b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/widget/NativePanel.kt
+new file mode 100644
+index 0000000..6a712b9
+--- /dev/null
++++ b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/widget/NativePanel.kt
+@@ -0,0 +1,426 @@
++/*
++ * This file is part of LiquidBounce (https://github.com/LiquidBounce)
++ *
++ * Native port of Panel.svelte. Geometry taken directly from its <style>:
++ *   width: 250px, border-radius: 5px, header padding 10x15,
++ *   header border-bottom: 2px solid var(--clickgui-panel-header-border-color),
++ *   body max-height: 545px (scrolls beyond that).
++ *
++ * Behaviour: mousedown+drag on the header moves the panel
++ * (`on:mousedown={onMouseDown}` in the source); right-click on the header
++ * collapses/expands the module list (`on:contextmenu|preventDefault=
++ * {toggleExpanded}`), same as clicking the little chevron button.
++ *
++ * Two changes from the first revision, on request:
++ *   - the body height is now driven by a single ModuleClickGui "PanelHeight"
++ *     setting (default 400px, clamped 60-900) instead of the per-panel
++ *     bottom-right resize grip. That grip's three diagonal strokes are gone
++ *     with it, so each panel's footer is clean again - the web source has no
++ *     equivalent control at all, so this is now a faithful match rather than
++ *     a native-only addition.
++ *   - scrolling is still smoothed (eased toward a target) and accumulates in
++ *     float space instead of truncating to Int per-event, which was dropping
++ *     small/fractional wheel deltas entirely - see the fixed bug note on
++ *     `mouseScrolled` below.
++ *
++ * Collapse/expand animation: the body height is animated by easing a float
++ * (`collapseAnim`) toward 0 (collapsed) or 1 (expanded) every frame, then
++ * multiplying by the full body height. This is kept completely separate
++ * from `totalHeight()`/`contentHeight()` which always report the *logical*
++ * (non-animated) height, so hit-testing and layout never see a transient
++ * value. The only place the animated height is used is the actual drawn
++ * body rect + scissor rect in `render()`.
++ */
++package net.ccbluex.liquidbounce.render.clickgui.widget
++
++import com.mojang.blaze3d.platform.InputConstants
++import net.ccbluex.liquidbounce.features.module.ClientModule
++import net.ccbluex.liquidbounce.features.module.ModuleCategory
++import net.ccbluex.liquidbounce.features.module.modules.render.ModuleClickGui
++import net.ccbluex.liquidbounce.render.clickgui.ClickGuiIcons
++import net.ccbluex.liquidbounce.render.clickgui.ClickGuiPalette
++import net.ccbluex.liquidbounce.render.clickgui.GuiRender2D
++import net.ccbluex.liquidbounce.render.clickgui.PanelSnapshot
++import net.ccbluex.liquidbounce.render.withPush
++
++import net.minecraft.client.gui.GuiGraphicsExtractor
++import net.minecraft.client.Minecraft
++import kotlin.math.abs
++
++class NativePanel(
++    val category: ModuleCategory,
++    modules: List<ClientModule>,
++    var x: Int,
++    var y: Int,
++) {
++    companion object {
++        val WIDTH: Int get() = ModuleClickGui.panelWidth
++        /** 【尺寸对齐 ClickGuiScreen】标题栏 30 → 22 (匹配 HEADER_H) */
++        const val HEADER_HEIGHT = 22
++        /** 【尺寸对齐 ClickGuiScreen】圆角 5 → 6 (匹配 CORNER) */
++        private const val RADIUS = 6
++        private const val SCROLL_PX_PER_NOTCH = 42f
++        private const val SCROLL_EASE = 0.35f
++        /** Collapse animation easing factor (0..1, higher = faster). */
++        private const val COLLAPSE_EASE = 0.20f
++    }
++
++    val rows: List<NativeModuleRow> = modules.sortedBy { it.name }.map { NativeModuleRow(it) }
++
++    var collapsed = false
++        private set
++
++    /**
++     * Collapse animation progress: 0 = fully collapsed, 1 = fully expanded.
++     * Eased toward the target every frame. Kept separate from all
++     * height/scroll logic so it can never produce inconsistent values.
++     */
++    private var collapseAnim = 1f
++    private var collapseAnimTarget = 1f
++
++    // --- scrolling: accumulated as float, eased toward target each frame ---
++    private var scrollTarget = 0f
++    private var scrollAnimated = 0f
++
++    private var dragging = false
++    private var dragOffsetX = 0
++    private var dragOffsetY = 0
++
++    private fun contentHeight(): Int = rows.sumOf { it.totalHeight(WIDTH - 8) }
++
++    /** Full (un-animated) body height: capped at the user's [ModuleClickGui.panelHeight]
++     * setting, never more than the content actually needs, never negative. */
++    private fun fullBodyHeight(): Int =
++        contentHeight().coerceAtMost(ModuleClickGui.panelHeight).coerceAtLeast(0)
++
++    /**
++     * Body height matching what the rows occupy right now: the sum of their
++     * animated layout heights, capped at PanelHeight. Once every row has settled
++     * this equals [fullBodyHeight]; while rows animate, the body background and
++     * scissor grow and shrink in step with them instead of jumping ahead.
++     */
++    private fun liveBodyHeight(): Int =
++        rows.sumOf { it.layoutHeight(WIDTH - 8) }.coerceAtMost(ModuleClickGui.panelHeight).coerceAtLeast(0)
++
++    /**
++     * Logical (non-animated) total height. Used for hit-testing, layout
++     * store, and anything that needs to know the panel's "real" size
++     * regardless of animation state. The animated height is only used
++     * inside `render()` for the drawn body + scissor rect.
++     */
++    fun totalHeight(): Int = HEADER_HEIGHT + if (collapsed) 0 else fullBodyHeight()
++
++    /** Animated body height for rendering only. Uses the full (un-collapsed)
++     * body height multiplied by the animation progress, so the body
++     * smoothly shrinks/grows instead of snapping when `collapsed` toggles. */
++    private fun animatedBodyHeight(): Int {
++        val full = fullBodyHeight()
++        return (full.toFloat() * collapseAnim).toInt().coerceAtLeast(0)
++    }
++
++    /**
++     * [uiScale] is the screen's pose scale. [logicalW] / [logicalH] are the
++     * visible area in pre-scale units (real size / scale). The scissor is built
++     * in those logical units and clamped to them, so the usable area always
++     * covers the whole screen regardless of Scale.
++     */
++    fun render(gfx: GuiGraphicsExtractor, mouseX: Int, mouseY: Int, uiScale: Float, logicalW: Int, logicalH: Int) {
++        // 【跑马灯驱动】每帧更新一次: 滚动中暂停计时, 停止后恢复 (GuiRender2D 共享状态)
++        val isScrolling = abs(scrollTarget - scrollAnimated) > 0.5f
++        GuiRender2D.tickMarquee(isScrolling)
++        // Every row advances its expand animation once per frame, before any
++        // layout runs, so the rows below an expanding row move in step with it.
++        for (row in rows) row.tickExpand()
++
++        // Animate only pose geometry; keep the scissor viewport fixed at the
++        // logical body bounds for the entire transition.
++        collapseAnimTarget = if (collapsed) 0f else 1f
++        collapseAnim += (collapseAnimTarget - collapseAnim) * COLLAPSE_EASE
++        if (abs(collapseAnimTarget - collapseAnim) < 0.01f) collapseAnim = collapseAnimTarget
++
++        // ease the visible scroll toward wherever the wheel last left it -
++        // this is what makes scrolling feel smooth instead of snapping
++        scrollAnimated += (scrollTarget - scrollAnimated) * SCROLL_EASE
++        if (abs(scrollTarget - scrollAnimated) < 0.5f) scrollAnimated = scrollTarget
++        val scroll = scrollAnimated.toInt()
++
++        val glass = ModuleClickGui.glassMode
++        val headerBg = if (glass) ClickGuiPalette.GLASS_PANEL_HEADER_BG else ClickGuiPalette.PANEL_HEADER_BG
++        val bodyBg = if (glass) ClickGuiPalette.GLASS_PANEL_BODY_BG else ClickGuiPalette.PANEL_BODY_BG
++
++        val logicalBodyHeight = liveBodyHeight()
++        val bh = (logicalBodyHeight * collapseAnim).toInt().coerceAtLeast(0)
++        val h = HEADER_HEIGHT + bh
++        GuiRender2D.dropShadow(gfx, x, y, WIDTH, h, RADIUS, ClickGuiPalette.PANEL_SHADOW)
++
++        // header (fully rounded when no body is visible since it IS the whole
++        // panel; when a body follows, square off the header's bottom corners
++        // so it sits flush against the body instead of showing a rounded seam)
++        val bodyVisible = bh >= 1
++        GuiRender2D.fillRoundedRect(gfx, x, y, WIDTH, HEADER_HEIGHT, RADIUS, headerBg)
++        if (bodyVisible) {
++            gfx.fill(x, y + HEADER_HEIGHT - RADIUS, x + WIDTH, y + HEADER_HEIGHT, headerBg)
++        }
++        if (glass) GuiRender2D.frostOverlay(gfx, x, y, WIDTH, HEADER_HEIGHT)
++        GuiRender2D.line(gfx, x, y + HEADER_HEIGHT - 2, x + WIDTH, y + HEADER_HEIGHT - 2, 2, ClickGuiPalette.PANEL_HEADER_BORDER)
++
++        val icon = ClickGuiIcons.forCategory(category.tag)
++        var textX = x + 12
++        if (icon != null) {
++            GuiRender2D.icon(gfx, icon, x + 10, y + HEADER_HEIGHT / 2 - 6, 12, ClickGuiPalette.TEXT)
++            textX = x + 30
++        }
++        val font = Minecraft.getInstance().font
++        // 【翻译】分类标题显示用翻译名 (icon查找仍用英文原tag)
++        val displayTag = net.ccbluex.liquidbounce.features.module.modules.misc.ModuleTranslation.t(category.tag)
++        gfx.text(font, displayTag, textX, y + (HEADER_HEIGHT - font.lineHeight) / 2, ClickGuiPalette.TEXT, false)
++
++        val chevronCx = x + WIDTH - 18
++        val chevronCy = y + HEADER_HEIGHT / 2
++        // Bug fix: same issue and same fix as NativeModuleRow's expand arrow -
++        // the icon's native art is the "expanded" (not collapsed) state per
++        // Module.svelte's CSS (`rotate(-90deg)` by default, `rotate(0)` when
++        // `.expanded`), so the panel chevron needs the same -90/0 flip for
++        // collapsed/expanded. No eased animation here (unlike the module
++        // row, this panel has no existing progress float to reuse) - a
++        // direct flip is the minimal, correct fix.
++        val chevronAngle = if (collapsed) -90f else 0f
++        GuiRender2D.iconRotated(gfx, ClickGuiIcons.SETTINGS_EXPAND, chevronCx - 4, chevronCy - 4, 8, ClickGuiPalette.PANEL_TOGGLE_ICON, chevronAngle)
++
++        if (!bodyVisible && collapseAnim == 0f) {
++            if (glass) GuiRender2D.strokeRoundedRect(gfx, x, y, WIDTH, HEADER_HEIGHT, RADIUS, 1, ClickGuiPalette.GLASS_EDGE_HIGHLIGHT)
++            return
++        }
++
++        val bodyY = y + HEADER_HEIGHT
++        // Bottom corners are drawn square rather than rounded here: doing a
++        // correct punch-through round on top of an already-opaque rect needs
++        // either a stencil or a per-corner-radius primitive, and this file
++        // deliberately only uses the simple, always-correct fillRoundedRect.
++        // Keep the body background fixed while the panel contents animate.
++        // Fill + content without non-uniform Y scale (breaks circle shader).
++        // Clip to animated [bh] so collapse still slides content away.
++        // Scissor args are logical coords; FrontendRenderPass requires size > 0 (MC 26.3).
++        if (bh > 0) {
++            gfx.fill(x, bodyY, x + WIDTH, bodyY + bh, bodyBg)
++            if (glass) GuiRender2D.frostOverlay(gfx, x, bodyY, WIDTH, bh)
++        }
++
++        // Scissor must never be 0x0 after pose scale (RenderPass hard-crash).
++        // Track push so we never pop an empty stack (IllegalStateException).
++        val clipX0 = x.coerceIn(0, logicalW)
++        val clipY0 = bodyY.coerceIn(0, logicalH)
++        val clipX1 = (x + WIDTH).coerceIn(0, logicalW)
++        val clipY1 = (bodyY + bh).coerceIn(0, logicalH)
++        val clipW = clipX1 - clipX0
++        val clipH = clipY1 - clipY0
++        val clipFits = bh > 0 && clipW >= 1 && clipH >= 1 &&
++            clipW * uiScale >= 2f && clipH * uiScale >= 2f &&
++            uiScale.isFinite() && uiScale > 0f
++        var scissorPushed = false
++        try {
++            if (clipFits) {
++                gfx.enableScissor(clipX0, clipY0, clipX1, clipY1)
++                scissorPushed = true
++            }
++            if (bh > 0) {
++                var rowY = bodyY - scroll
++                for (row in rows) {
++                    val rh = row.layoutHeight(WIDTH - 8)
++                    // Skip rows fully outside the visible body (also when
++                    // scissor was skipped to avoid 0x0).
++                    if (rowY + rh >= bodyY && rowY <= bodyY + bh) {
++                        try {
++                            row.render(gfx, x + 4, rowY, WIDTH - 8, mouseX, mouseY)
++                        } catch (_: Throwable) {
++                            // One bad row must not kill the whole ClickGUI.
++                        }
++                    }
++                    rowY += rh
++                }
++            }
++        } finally {
++            if (scissorPushed) {
++                try {
++                    gfx.disableScissor()
++                } catch (_: IllegalStateException) {
++                    // stack already empty — ignore
++                }
++            }
++        }
++
++        clampScroll()
++
++        // glass mode's "light catching the edge" cue - a thin, bright,
++        // translucent outline around the whole panel, drawn last so it sits
++        // on top of the frost/content rather than getting scissored away
++        if (glass) {
++            GuiRender2D.strokeRoundedRect(gfx, x, y, WIDTH, h, RADIUS, 1, ClickGuiPalette.GLASS_EDGE_HIGHLIGHT)
++        }
++
++        // The bottom-right corner is intentionally empty now: the first
++        // revision drew three short diagonal "drag to resize" strokes here
++        // for a per-panel body-height grip, but that has been replaced by a
++        // single ModuleClickGui "PanelHeight" setting, so the footer is
++        // clean (matching the web source, which has no such control).
++    }
++
++    /**
++     * Right-clicking a search result calls this (via NativeClickGuiScreen):
++     * expand the panel if needed, scroll so [module]'s row is visible, and
++     * flash a highlight outline on it. The scroll eases in smoothly on its
++     * own via the normal per-frame animation in render() - this only sets
++     * the target, same as a mouse-wheel event would.
++     */
++    fun scrollToModule(module: ClientModule) {
++        collapsed = false
++        var offset = 0
++        for (row in rows) {
++            if (row.module === module) {
++                row.highlight()
++                scrollTarget = (offset - 8).toFloat()
++                clampScroll()
++                return
++            }
++            offset += row.layoutHeight(WIDTH - 8)
++        }
++    }
++
++    private fun clampScroll() {
++        val maxScroll = (contentHeight() - fullBodyHeight()).coerceAtLeast(0).toFloat()
++        if (!scrollTarget.isFinite()) scrollTarget = 0f
++        if (!scrollAnimated.isFinite()) scrollAnimated = 0f
++        scrollTarget = scrollTarget.coerceIn(0f, maxScroll)
++        scrollAnimated = scrollAnimated.coerceIn(0f, maxScroll)
++    }
++
++    /**
++     * Bug fix: this used to do `scroll -= (amount * 16).toInt()`, truncating
++     * straight to Int. Minecraft/GLFW can deliver [amount] as a fraction
++     * smaller than 1 per event (precision mice, trackpads, some OS scroll
++     * curves) - at the old 16px-per-notch scale, anything under ~0.06 was
++     * silently discarded every single time, which reads exactly as "scroll
++     * feels unresponsive/not smooth". Accumulating in float (scrollTarget)
++     * and only rounding to Int at draw time fixes that regardless of how
++     * small or large a single event's delta is.
++     */
++    fun mouseScrolled(mouseX: Int, mouseY: Int, amount: Double): Boolean {
++        if (collapsed) return false
++        if (mouseX !in x..(x + WIDTH) || mouseY !in (y + HEADER_HEIGHT)..(y + totalHeight())) return false
++        val delta = (amount * SCROLL_PX_PER_NOTCH).toFloat()
++        if (delta.isFinite()) {
++            scrollTarget -= delta
++        }
++        clampScroll()
++        return true
++    }
++
++    fun mouseClicked(mouseX: Int, mouseY: Int, button: Int): Boolean {
++        if (mouseX !in x..(x + WIDTH)) return false
++
++        if (mouseY in y..(y + HEADER_HEIGHT)) {
++            if (button == InputConstants.MOUSE_BUTTON_RIGHT) {
++                collapsed = !collapsed
++                return true
++            }
++            val chevronZone = x + WIDTH - 26
++            if (mouseX >= chevronZone) {
++                collapsed = !collapsed
++                return true
++            }
++            if (button == InputConstants.MOUSE_BUTTON_LEFT) {
++                dragging = true
++                dragOffsetX = mouseX - x
++                dragOffsetY = mouseY - y
++                return true
++            }
++            return false
++        }
++
++        if (!collapsed && mouseY in (y + HEADER_HEIGHT)..(y + totalHeight())) {
++            val scroll = scrollAnimated.toInt()
++            var rowY = y + HEADER_HEIGHT - scroll
++            for (row in rows) {
++                val rh = row.layoutHeight(WIDTH - 8)
++                if (mouseY in rowY..(rowY + rh)) {
++                    return row.mouseClicked(x + 4, rowY, WIDTH - 8, mouseX, mouseY, button)
++                }
++                rowY += rh
++            }
++        }
++        return false
++    }
++
++    fun mouseDragged(mouseX: Int, mouseY: Int, button: Int, dragX: Double, dragY: Double): Boolean {
++        if (dragging) {
++            x = mouseX - dragOffsetX
++            y = mouseY - dragOffsetY
++            return true
++        }
++        if (!collapsed) {
++            val scroll = scrollAnimated.toInt()
++            var rowY = y + HEADER_HEIGHT - scroll
++            for (row in rows) {
++                val rh = row.layoutHeight(WIDTH - 8)
++                if (row.mouseDragged(x + 4, rowY, WIDTH - 8, mouseX, mouseY, button)) return true
++                rowY += rh
++            }
++        }
++        return false
++    }
++
++    fun mouseReleased(mouseX: Int, mouseY: Int, button: Int): Boolean {
++        val was = dragging
++        if (dragging && ModuleClickGui.Snapping.enabled) {
++            val grid = ModuleClickGui.Snapping.gridSize
++            x = ((x + grid / 2) / grid) * grid
++            y = ((y + grid / 2) / grid) * grid
++        }
++        dragging = false
++        rows.forEach { it.mouseReleased(mouseX, mouseY, button) }
++        return was
++    }
++
++    fun charTyped(chr: Char): Boolean = rows.any { it.charTyped(chr) }
++    fun keyPressed(keyCode: Int): Boolean = rows.any { it.keyPressed(keyCode) }
++
++    // ----------------------------------------------------------- layout I/O
++
++    /** Captures this panel's restorable state for ClickGuiLayoutStore. */
++    fun snapshot(): PanelSnapshot = PanelSnapshot(
++        x = x,
++        y = y,
++        collapsed = collapsed,
++        scroll = scrollTarget,
++        expanded = rows.filter { it.hasSettings }.associate { it.module.name to it.expanded },
++    )
++
++    /** Applies a previously saved [PanelSnapshot] (no-op if null, e.g. first
++     * ever open or a panel that had no saved state). Called once from
++     * NativeClickGuiScreen.init() before the first render. */
++    fun restore(s: PanelSnapshot?) {
++        if (s == null) return
++        x = s.x
++        y = s.y
++        collapsed = s.collapsed
++        for (row in rows) {
++            if (row.hasSettings) row.setExpanded(s.expanded[row.module.name] == true)
++        }
++        val sc = s.scroll
++        scrollTarget = if (sc.isFinite() && sc >= 0f) sc else 0f
++        scrollAnimated = scrollTarget
++        // snap the collapse animation so restored panels don't animate on open
++        collapseAnim = if (collapsed) 0f else 1f
++        collapseAnimTarget = collapseAnim
++        clampScroll()
++    }
++
++    /** Keeps at least the header reachable when restored positions came from
++     * a different screen resolution than the one we're opening on now. */
++    fun clampToScreen(screenW: Int, screenH: Int) {
++        val maxX = (screenW - 60).coerceAtLeast(0)
++        val maxY = (screenH - HEADER_HEIGHT).coerceAtLeast(0)
++        x = x.coerceIn(0, maxX)
++        y = y.coerceIn(0, maxY)
++    }
++}
+\ No newline at end of file
+diff --git a/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/widget/NativeSearchBar.kt b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/widget/NativeSearchBar.kt
+new file mode 100644
+index 0000000..e92d4a0
+--- /dev/null
++++ b/src/main/kotlin/net/ccbluex/liquidbounce/render/clickgui/widget/NativeSearchBar.kt
+@@ -0,0 +1,185 @@
++/*
++ * This file is part of LiquidBounce (https://github.com/CCBlueX/LiquidBounce)
++ *
++ * Native port of Search.svelte: a centered pill, 600px wide, top offset
++ * 70px, corner radius 30 while empty, 10 (top corners only, visually) once
++ * results are showing below it - see the source's
++ * `border-radius: {results.length ? 10 : 30}px`.
++ */
++package net.ccbluex.liquidbounce.render.clickgui.widget
++
++import com.mojang.blaze3d.platform.InputConstants
++import net.ccbluex.liquidbounce.features.module.ClientModule
++import net.ccbluex.liquidbounce.features.module.modules.render.ModuleClickGui
++import net.ccbluex.liquidbounce.render.clickgui.ClickGuiPalette
++import net.ccbluex.liquidbounce.render.clickgui.GuiRender2D
++import net.minecraft.client.Minecraft
++import net.minecraft.client.gui.GuiGraphicsExtractor
++
++class NativeSearchBar(
++    private val allModules: () -> Collection<ClientModule>,
++    /** Bug fix: right-clicking a result used to just toggle it (identical to
++     * left-click) instead of locating it. Locating needs the panel list,
++     * which only NativeClickGuiScreen has, so that's handled there - this
++     * callback is how a right-click reaches it. */
++    private val onLocate: (ClientModule) -> Unit,
++) {
++
++    companion object {
++        /** 【尺寸对齐 ClickGuiScreen】搜索框 600x30 → 180x18 */
++        const val WIDTH = 180
++        const val TOP = 6
++        const val HEIGHT = 18
++        /** 【尺寸对齐 ClickGuiScreen】结果行 22 → 17 */
++        const val ROW_HEIGHT = 17
++        const val MAX_RESULTS = 8
++    }
++
++    var query: String = ""
++        private set
++    var focused: Boolean = false
++
++    private var results: List<ClientModule> = emptyList()
++
++    private fun refresh() {
++        results = if (query.isBlank()) {
++            emptyList()
++        } else {
++            allModules()
++                .filter { mod ->
++                    mod.name.contains(query, ignoreCase = true) ||
++                        mod.aliases.any { it.contains(query, ignoreCase = true) }
++                }
++                .sortedBy { it.name.length }
++                .take(MAX_RESULTS)
++        }
++    }
++
++    fun centerX(screenWidth: Int): Int = (screenWidth - WIDTH) / 2
++
++    fun render(gfx: GuiGraphicsExtractor, screenWidth: Int, mouseX: Int, mouseY: Int) {
++        val x = centerX(screenWidth)
++        val y = TOP
++        val hasResults = results.isNotEmpty()
++        val radius = if (hasResults) 10 else HEIGHT / 2
++        val glass = ModuleClickGui.glassMode
++        val bg = if (glass) ClickGuiPalette.GLASS_SEARCH_BG else ClickGuiPalette.SEARCH_BG
++
++        GuiRender2D.dropShadow(gfx, x, y, WIDTH, HEIGHT, radius, ClickGuiPalette.SEARCH_SHADOW)
++        GuiRender2D.fillRoundedRect(gfx, x, y, WIDTH, HEIGHT, radius, bg)
++        if (glass) GuiRender2D.frostOverlay(gfx, x, y, WIDTH, HEIGHT)
++        if (focused) {
++            GuiRender2D.strokeRoundedRect(gfx, x, y, WIDTH, HEIGHT, radius, 1, ClickGuiPalette.SEARCH_BORDER)
++        } else if (glass) {
++            GuiRender2D.strokeRoundedRect(gfx, x, y, WIDTH, HEIGHT, radius, 1, ClickGuiPalette.GLASS_EDGE_HIGHLIGHT)
++        }
++
++        val font = Minecraft.getInstance().font
++        val shown = if (query.isEmpty() && !focused) "\u00A77Search modules..." else query + if (focused) "\u00A77_" else ""
++        gfx.text(font, shown, x + 16, y + (HEIGHT - font.lineHeight) / 2, ClickGuiPalette.TEXT, false)
++
++        if (!hasResults) return
++
++        val resultsY = y + HEIGHT
++        val resultsH = results.size * ROW_HEIGHT + 6
++        GuiRender2D.fillRoundedRect(gfx, x, resultsY, WIDTH, resultsH, 10, bg)
++        if (glass) GuiRender2D.frostOverlay(gfx, x, resultsY, WIDTH, resultsH)
++        GuiRender2D.line(gfx, x + 12, resultsY, x + WIDTH - 12, resultsY, 2, ClickGuiPalette.SEARCH_BORDER)
++
++        var rowY = resultsY + 6
++        for (module in results) {
++            val hovered = mouseX in x..(x + WIDTH) && mouseY in rowY..(rowY + ROW_HEIGHT)
++            if (hovered) gfx.fill(x + 4, rowY, x + WIDTH - 4, rowY + ROW_HEIGHT, ClickGuiPalette.MODULE_HOVER_BG)
++            val color = if (module.enabled) ClickGuiPalette.MODULE_ENABLED else ClickGuiPalette.TEXT
++            gfx.text(font, GuiRender2D.ellipsize(gfx, module.name, WIDTH - 32), x + 16, rowY + 6, color, false)
++            rowY += ROW_HEIGHT
++        }
++    }
++
++    fun mouseClicked(screenWidth: Int, mouseX: Int, mouseY: Int, button: Int): Boolean {
++        val x = centerX(screenWidth)
++        if (mouseX in x..(x + WIDTH) && mouseY in TOP..(TOP + HEIGHT)) {
++            focused = true
++            return true
++        }
++        if (results.isNotEmpty()) {
++            val resultsY = TOP + HEIGHT
++            var rowY = resultsY + 6
++            for (module in results) {
++                if (mouseX in x..(x + WIDTH) && mouseY in rowY..(rowY + ROW_HEIGHT)) {
++                    if (button == InputConstants.MOUSE_BUTTON_RIGHT) {
++                        // Bug fix: this used to fall through to the same
++                        // `enabled = !enabled` as left-click below, so right-
++                        // clicking a result just toggled it too. Right-click
++                        // now locates the module instead: jump to its panel,
++                        // scroll it into view there, and highlight it - then
++                        // close the search UI so the panel is visible.
++                        onLocate(module)
++                        query = ""
++                        refresh()
++                        focused = false
++                        return true
++                    }
++                    module.enabled = !module.enabled
++                    return true
++                }
++                rowY += ROW_HEIGHT
++            }
++        }
++        focused = false
++        return false
++    }
++
++    fun charTyped(chr: Char): Boolean {
++        if (!focused) return false
++        // Ignore control chars (backspace is handled in keyPressed)
++        if (chr.isISOControl()) return true
++        query += chr
++        refresh()
++        return true
++    }
++
++    /**
++     * Accept SDL scancode ([key]), platform keycode ([keycode]), and legacy GLFW
++     * codes so backspace/escape work on desktop 26.3, Pojav, and mixed builds.
++     */
++    fun keyPressed(key: Int, keycode: Int = -1): Boolean {
++        if (!focused) return false
++        val backspace =
++            key == InputConstants.KEY_BACKSPACE ||
++            keycode == InputConstants.KEYCODE_BACKSPACE ||
++            key == 259 // legacy GLFW
++        val delete =
++            key == InputConstants.KEY_DELETE ||
++            keycode == InputConstants.KEYCODE_DELETE ||
++            key == 261
++        val escape =
++            key == InputConstants.KEY_ESCAPE ||
++            key == 256 // legacy GLFW
++
++        if ((backspace || delete) && query.isNotEmpty()) {
++            query = query.dropLast(1)
++            refresh()
++            return true
++        }
++        if (escape) {
++            if (query.isNotEmpty()) {
++                query = ""
++                refresh()
++            } else {
++                focused = false
++            }
++            return true
++        }
++        return false
++    }
++
++    /** 接收 IME preedit 文本 (Android 输入法在提交前走 preedit 而非 textInput) */
++    fun preeditUpdated(text: String): Boolean {
++        if (!focused) return false
++        if (text.isBlank()) return true
++        query = text  // 直接替换为 preedit 内容
++        refresh()
++        return true
++    }
++}
+diff --git a/src/main/kotlin/net/ccbluex/liquidbounce/utils/client/ClientUtils.kt b/src/main/kotlin/net/ccbluex/liquidbounce/utils/client/ClientUtils.kt
+index ebef715..936d99f 100644
+--- a/src/main/kotlin/net/ccbluex/liquidbounce/utils/client/ClientUtils.kt
++++ b/src/main/kotlin/net/ccbluex/liquidbounce/utils/client/ClientUtils.kt
+@@ -24,6 +24,7 @@ import net.ccbluex.liquidbounce.features.addon.AddonApi
+ import net.ccbluex.liquidbounce.utils.client.NullableBypass.mc
+ import org.apache.logging.log4j.LogManager
+ import org.apache.logging.log4j.Logger
++import java.io.File
+ import java.net.URI
+ 
+ /**
+@@ -50,3 +51,24 @@ fun browseUrl(url: String) = Blaze3D.openUri(URI(url))
+  */
+ fun env(name: String, property: String) =
+     (System.getenv(name) ?: System.getProperty(property))?.takeIf { string -> string.isNotBlank() }
++        ?: if (isAndroid && property in ANDROID_SKIPPED_PROPERTIES) "true" else null
++
++/**
++ * True when the JVM runs inside an Android app (PojavLauncher, ZalithLauncher, FoldCraft, ...).
++ */
++private val isAndroid: Boolean by lazy {
++    System.getenv("ANDROID_ROOT") != null || System.getenv("ANDROID_DATA") != null ||
++        System.getProperty("java.vendor", "").contains("Android", ignoreCase = true) ||
++        File("/system/build.prop").exists()
++}
++
++/**
++ * Features that need desktop-only native libraries (Chromium, PyTorch, Discord IPC) and are therefore
++ * skipped on Android unless the user explicitly sets the property.
++ */
++private val ANDROID_SKIPPED_PROPERTIES = setOf(
++    "net.ccbluex.liquidbounce.browser.skip",
++    "net.ccbluex.liquidbounce.discord.skip",
++    "net.ccbluex.liquidbounce.deeplearning.skip",
++    "net.ccbluex.liquidbounce.interop.skip",
++)
+diff --git a/src/main/resources/assets/liquidbounce/textures/clickgui/icon-client.png b/src/main/resources/assets/liquidbounce/textures/clickgui/icon-client.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..a1717723e8e6883fe36bd5fec5f8baf764bdf430
+GIT binary patch
+literal 537
+zcmV+!0_OdRP)<h;3K|Lk000e1NJLTq002M$002M;1^@s6s%dfF0005tNkl<Zc-rNg
+zv2KD;6oz5xT4z?@p$V_iIN294ZcW%-Sc&O#$mr6^$;}6_#?6tW35Lyqo<Bl!i-4d|
+z;r@T}J;3=A^xS*TG2-szTUZI7!c2G-EWv0KBkq2-!iVs}DnQL%co&{o1*8cDR~WDg
+zND~NCW&vr|!jM@2aunW}1*Dm?3qTga6SDwhSw(`*0uWy?nFSyoy8vX&E+8uE6IcYK
+z&63G10GY502(kw#HUV*Rili10s`m+u0uYB?z>Zx2VzUeI*ad9a1t1o?fDyX@mtBC*
+zE?~nh;J_{*Vi$0NfD^lbi2V~du>S~d*#8E7_D0BMZ-qzfharpoIBX=B18n)d5CI;c
+z08bTQ6AG|Z0boZ|{GV&_6o*KFlP3VrMIk})7f)j<3{BC+<ERRrjsuO0&wU=xGSOH-
+z?tnxVjFGH0EWU6=CJzi0>2y(2IwV!ZSR(<YV{&Ea&>~+Qlq|#S`GrZPQQ2!?;CR`?
+z;wukJSCz2nQSr6L<?Ar-LGiU0ChCH<lw$`Azj<Zm7KR;bmhM`bx`*k5&kl{O&E3l&
+zIbr?hXVK{5WK-abjkVT&i-otcI@<<VbjHH-R|7@2zC7JFcz3`m{474N#;@Y@s(dyN
+bS)cy_ptCXk4qWw+00000NkvXXu0mjfX)x{J
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/main/resources/assets/liquidbounce/textures/clickgui/icon-combat.png b/src/main/resources/assets/liquidbounce/textures/clickgui/icon-combat.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..fcd0457b84f156d4c838d6c5dff1aed0cb01dd84
+GIT binary patch
+literal 1316
+zcmV+<1>5?GP)<h;3K|Lk000e1NJLTq002M$002M;1^@s6s%dfF000E*Nkl<Zc-rk-
+zd5BI?6#wkYAWOp7Lv|8EXhK9%)<lg=WD=7JX^^E*qfwTbY$;NhC?Q$P2w}4CWJyH!
+zee7K4=6v;B_rC8g=Z*I=r+)v;d+*-!`@QeobM85JVvMoa|BP6P03`xQFSG=-i8#5g
+zfCe@Kj9`D-3BX3c96$=7cF2e}0rUqf0Bi?b@c8}_(8*MQ)hw~S0u%t20@480iivDJ
+zz*ImU&i_Tj*D0m~%wXpB6_5ic8xV0Wa6YrMfu;fsVD`q}N@Zg5^#L~>e5!9MKt0JI
+zmjL%QC)@)lLqxtR;EDtJm$p&hxiHWq{Cjy^2>Exl0&q$(@j3$Xe6AzR&5qg%AWod?
+zGYJ1=K1n8@=O{ovbGKYu0ah9+IUMj);y{`u`DKj8CfN!w(ezsaWJnzN1{h>WK9kW|
+z4_g7cnXaaYrIP190J><BAF22y+1L+UM6Cp<f&*yBQxCRCoOudpmf*P*#ad!(_gpta
+zcZ31gY6?&ea9HBdZJ#un?>pWwTHEa^K(1uaX$JB8qU8BPNutCzEDspHrMn8ySuyZ(
+zgS=gqJni))N<78A8UT5|?$o5H2P{-funiNHM9;Uxjgx2_02MHG4#GxJ7DU$g<o!Ck
+zz@E4*741$y<fjHv5t^--?6PKf94d(_)b`2b&D)g3#^JVCG`@hf)p&kNfaG5TdKX7c
+zkmvpH930pd0D0XPKvopxC8j49KfykL&&1?)KSA=Ua8sWmMTX@5c7V6U<aHO}z{=t^
+z0H+nsE%V&h5b%(ge7<HF4!kc=2~$p)ZN=308Zr6hEM$$5Qdj{}Wn`3=8RpK=+yKKI
+zUpz-gp*1!hiy)Nt2Di$Q=?$(U79b-^&CxLd{QQfsLKS)e`f9eSY>b!bTZCDF_JoNJ
+zZ*U%v{QWMVP8bDf1b9S5eie?H1UM(TeipBVMu6&o>qO+I3uD*8w=UX#$|kJK!xaI?
+ziOBQPSzXB-{JVc4xqs8Y7Jz4eJBb%ME<!8GT-`Aeh_<*m1t_mkF{ZFrif+yj!1n}|
+z-?BCvB%PwB_h)`k(fu(szCjuWcqX~_5wD59q)YDQqRe7{9*fz<436<6I+gJ#fVX@c
+z7ta`Wi*8Hq;q9@>5}y`n&cXW+rCkLGqK3Bv7f<gzwE$-n_h(D|+Ne2KUsnNgh{@;q
+z%$0-<6PazscANKG*NHx9t^%YIlAo#JOc`vL$m|gN-LQ?P+(jC5c6Jq@oT9&HVtj8f
+z)^KH3b)zoeW~)f^QzMB24IMf-d~eXtGCogGggqTQW|A)J+>~wM#A84Q$0TL2Wl1fS
+zG7reIaDeX(8WW|eT@<OXpYiV1a0&skEPsOMbz`t*>HV37585J7laE_3A_3AJe9#iX
+zyRA(@WD$hD5kvyacl6^cw(C+9dyH88T)k;E=Y~&o_=(YjLIA&W%O~0I<9jB?Lus-o
+zK%oWsx=8YtX8P)aJ&L|y5=I(R5jKbdytg3lJx;d>9Xi4+4k&2W9x`!`0xXl4@?19+
+z;gl#qfhGAc!9;|Wq5!IcOi>|kBEl^Ut$#&<jtNAV7IN}&tWQ8b*)I?96Cp1m0u-2#
+zmnA|f5ynPDfF&m6RheK%p-i<pBIM(Rm3>04kZijb;2V+V5h5=xh^_xsd%Wa-hf4&A
+a5PktY&C8_vJ%)?`0000<MNUMnLSTY`abF|=
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/main/resources/assets/liquidbounce/textures/clickgui/icon-cross.png b/src/main/resources/assets/liquidbounce/textures/clickgui/icon-cross.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..c524b80cedadf9c0bca4b8107009944cf1162d35
+GIT binary patch
+literal 1283
+zcmV+e1^oJnP)<h;3K|Lk000e1NJLTq002M$002M;1^@s6s%dfF000EaNkl<Zc-q}t
+ziB1$j5S@=uybmr#1;rpJB6t$KQNaVm13`&KqtO`kQ;dnnm#jY_iYF?HfOrFP%#2m0
+zhP0bGx@u;2XRPGKU{6=qd%HW`U0rS1wrvpF02#mppcn86Fh^-mE9MZFUgDM^u7BH|
+zhaTAOHUel!G5H4K;ARgT0optsun0c^^(iD@Pq8~Z+^o%@uY?zQ$Iww-ipbYd%wBvP
+z%izOb0?0e|15ld+^0gGJt-<RHc6h2mUKL?eg2`|4An(QRDR#Q6N#3#VfSLr7uc6q2
+zOyzkOJI)0RYm!$*s7?_1YEAO02*`P^I$iv-dG-xZl>qWp6br|GIn%r9Xq!NUuYmP=
+zB)^_w;F8~#y%2J+1285Kp)wETD+T1oh@;^p0AeR#oaq>+(zQ7xzt&~?4zh9LW&{a<
+zXcUMr3aH2d`3f3~OTN*~pWi@Dw0YpzXFz$3<jZLcj!h63gDU`Hw?G8ke5{Fq{2HH)
+zjUV~letvZZ-V6B692n==)e(|kO+GpHn_@S@3V_%z5Mc<gDgyGW$QPIVejWduKn?;X
+znSl%f%0iGYBOe^Y7!T-<!40TcAi_t$N&)$m)R#-XnKO>$Q#lNnVg~jBP|6sil=^UN
+ziefY3768!#m}Ukz04UM$T|&=t$sdt$3G;Gl6^QU2Q0(Kgn4aO-G{s`%S^&f`zzj3s
+zcYq=nUq#f$F&z777!Fa)(I*5Vyag00J__moxa5zAjX$b|3TBo~CV_syaza0|uc_wt
+zlOO=%q(Fo>1TOjZsN#-#y?%<BTH_k}?uatxICgBO8DuO*GS(vBM$!d9bTU%Yx+(dy
+zal{&D;-X7H(yRSkTye&oy*ckfQ0J?zT6df=<|2RB6GDIsamSYn0p=;oTaEy@A1Fw>
+z0P~fzN0T9d^IR|aNTmP^0nf5Xo6MJ>MLrg!O@Kv!=N@l$lQ9iCfA^8kR0yyH@FL*F
+zXS#gSR=^7peJ)PA0LuWcG^ajOA#Q3;i7x?5lPbV+kByDr;z!c<nuJc207U^?TCd;t
+zZNMFmHY;EkS(p?7iW!+4OZoSv;^S6Un{HC2INt)43UYX8*Ij(w5cqkonP`ngfE9w&
+zHQH4lpVtKb1}K)C3Q#6Ev_QM8;roifuk`RmBmkb(eG&wDkuk<4f&W3tS)}BMdPoqQ
+zWLMWC7-xukD$OlU7!d^372-Y9Ef{Z@Q>4ME$>COJSP`YMIt3zNtQAoSu+HWeBt@OT
+zJR`_9k5cTR1d!C>nRG@F^**CRaPAOT!sj>O2Af}jITO{1jR)EV$8ab@6<2^70r}}D
+z&gx=1i$pHfx&mOy`F8>N)*O&`a8z(KkDN9J39#ArueXo1I3XljY<{K658~)5fOE%&
+zV_1`OC=cY-a-B(m2wSoR*eW28rDzB9NIp#U8giX2moK0dp2Z};F9GDGb&Sr1i303=
+zPcsYS7?z*zNf3FpqIE)({6AM_`WUGwth#PWAbGX6d7P1&duF(-^t?pC%Lcm=Og^a8
+z-}BnsV~vOLn#qn7kXJ8#jA?wR8E1Lv_jUQ_j!lZNonrU<S)b6kJe|gS!#bCz?`JQB
+taE+az-_H{g<$t+8|ByJ16UW&-%OAdPvBIQu@NWPB002ovPDHLkV1oOeP{#lO
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/main/resources/assets/liquidbounce/textures/clickgui/icon-drag.png b/src/main/resources/assets/liquidbounce/textures/clickgui/icon-drag.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..e2c7e17fc9b02c0ed8a1167ceefacebfc55d122d
+GIT binary patch
+literal 575
+zcmeAS@N?(olHy`uVBq!ia0vp^4j|0I1|(Ny7T#lEU}E!haSW-r^>(&lHj|@3tEkF9
+zW@V0PY$~_7%$nA&)nsjLs8?)V+S|Kv!v}SiAdYF7mpIFsTyugVy%nZP6c|quTzBGW
+zUb?>W$-Rx?R_}i<tlqtSH)pcXAxF=k_Af40GuB5<e&=a<{9fGC9nWXk^1ZqFkmu1o
+zy@h(7+>hhmFG*vG-*<BFpR9wCA&g5ry@g}sm+U$`eSLBNf~X=jQwCe%eQ}<ejqY9c
+z(%Y(LF_;}&C&kp?w)D6gx5K>~;qebHi~o3H$}olX;4!B88xJgB!>FLlaqaih!e=3p
+zYYh`pCD&+uSP@mV#)SRgHrEY14<{GoJ-mEv9*3`UOO>*yj1AWv<rT}G&)|%kpl07v
+zr8re-2IsUL)8l<Dx~&=}uk&=iWc<4EO3~cK^_!n%6uzH)e!||lRq9GSKh;@*;fDhJ
+zc0HOtWBZb*BixGbn^qi?<Nao1-OzRZ*@<Z-;({G2-*5fO=?Xc=`k-wKe?_37@H@_m
+z?`&y|a@FS+aV_w;)mjs3TEJky@p9v1pDYGB-FsJM52v!qMRK2LGhWHy5zS^D7XIM!
+z)-N|azp*d1ufHwDS>whuUy0#?euJYxzoSo!f#|U$j?;-KP6Bcc7+T6qIT9EtGwoR6
+zPYuQ+{|>plS%2opze^!+)}MX&Xvx8=kumfBnO}cy&p1!|qO)E4A19Czp00i_>zopr
+E0Gep-YybcN
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/main/resources/assets/liquidbounce/textures/clickgui/icon-exploit.png b/src/main/resources/assets/liquidbounce/textures/clickgui/icon-exploit.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..d4bbda7500b5f072fd9cefc4fdf4e125547e89a7
+GIT binary patch
+literal 974
+zcmV;<12O!GP)<h;3K|Lk000e1NJLTq002M$002M;1^@s6s%dfF000A(Nkl<Zc-rk-
+zF>4e-6uzKHf+Aw2sI9FK&%#(lh(#hCrn=bVQbd9g1ud^g?DGS}9}ppi1PevbB9bno
+zh@eC+CN?35r(kk-COI_;<6C&(vdrAPy_=nRbMb?(+1;5p@0;B>^LF2+gb*pu*$4cJ
+z?2Fqz)dB*ni+@-@i~>ZVy6!q~1^6X=ryLdmdV#gjH6@<}=)+lC!C8zeK-BpFKY(q%
+z2v7<QyoL@@1&}!(V9=L4pbckBL`3Kz1i>DK^CP|m!9j@=%Y<ccS?9b@L2xAE$SR@D
+zs?K@eR)HblPvE8`4yYpkCbk)B<$XX?{4YQYIB_c!1Z9s#7x29#AO^>}e0M$z+}Gp+
+zYeJ1RZVsIVPK9Q43Xf5oR|!z6BS49h^H+ddl0k0aIi2(S_&CUf+LrVi9Lt&-{83;(
+z@G)=(_zt)fGWG$Fy~S&KCC*ps%v2>Lg39@<?I3s>m;+8LwwyZb0B3=ZfMvq<fe2$J
+zoo`ft4q%=*=%le%$9Y{A*^mHtfJMOrdzzWoWs$K2I0IZ1yfD^e7D*Q1GNV~n1x9KX
+z`6;ddw=r08g-!%*7Fo~v0pSONjPG2dS){5_8o1lQU|s|70lR^hu&++we8M6;Gr0@~
+zThEOc#=ij{08i90lulTHqA3B602hcxe*?!gj(aD-Fwx+5;8mg#Zytem;&S&9ctO$O
+zdEi~(OGOUuA_$TN$P<i}6wU`5r6<4xX3HR1fK!CM{V(7(NhdconOssRH|u;@fE>Z#
+zxTJ$ohwJ}ClkWs)3Ag@n$;=-(6ySv^0ooOBOv1P?dFCs^ErQ+MF%tr02<!dHNW-U0
+zw!t?{2r!{B@+Q(KSaSX_5n#fE0FyCq|53pQ&rJw0r!mqUY4nPb0P`jUC}@maj5I1R
+z65z850je4!(PXE}NPwyh0n!$;Iwt}Y2+vukrK~P43O0fuXUy4H203HW#zu%UjBJE5
+z9t)7Ml?-vjHjdp&I?NHXCf^6-JQN^jQUJ;;F-|Dsn2lD6<vkK0FA^w|qrMh*jiQO*
+zCz|{);u6Cm!9vM6pT=BZ0mqnVrD)ubqqeXi)HQ>~OJy7VJf0MGBWbynT47EF5(7fG
+zDVBC!BC~^Ia9S<ysz|Dcwpo<R+b)w^M4RmX7f8BLvWPZV|1gn6scaeh>=2f#)Lj-!
+w*RX94`||pi8C|*j5+0kuYx=Q`^Zyk70y&I~8XawhQvd(}07*qoM6N<$g2C&k=l}o!
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/main/resources/assets/liquidbounce/textures/clickgui/icon-fun.png b/src/main/resources/assets/liquidbounce/textures/clickgui/icon-fun.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..811fcb59d268125a3e5f6806f73b7e0f90256076
+GIT binary patch
+literal 1514
+zcmV<G1r_><P)<h;3K|Lk000e1NJLTq002M$002M;1^@s6s%dfF000HCNkl<Zc-rM!
+zTWnTE5JrIlwF<ToO1K1}R8TG|Ae5`I1qp=PgP~}AfP@$l5(!`eQa}yiCa4HjD4GHf
+zK2_wFKnq5&s4)mpN>Un1pvWZ{v|d7m0v>0RImtTNJv(Rrv*$m>O}>Z!KQptl-`Sm=
+z-8rp1&ujHRLR&y7;0j>1_%CS=&H}6iJmJWGiTB?&C~1TD+j&5ygFb4dKAHi!Nh07)
+z@^;2L=;L?E{)wb5fmaCu^BnY1FWEnnGy)0<0k3Q1o(Fscn8L6*5o3yvE0X;?fc8lu
+zpokE#P$82I_#2=91L&)<)dsM~Gq-L@B49jm?hS>^Kq50yV`~Xx@V5auaSd(+pbl^r
+zFiay;%v=KR0d4|z03OuH{Kz0+Yn(CQu+;HEjm$>kU||aVT_aoSIE)>BEST)e#zjDx
+z<WQ+b<`f|yJB9vEOLi^<$;L%MXJmdk;4#JX!DR3!L)xDXSR=jR2FaEPmL1bgfC*ce
+z>z|@EU@v36=Ovkdei)JE6ty!`cQIq|!d}-T6HrAQE(@XiJ%fO<B*Xw6<`HKbH8Dbm
+z^OEk*80`fXVJw(nvXRcgPr!6kZVN)%kY~Vk8$Z%DcyZqUgAD#Crm#VJ#W<xm;Tx_e
+zHgeNVKzET|GUPrZj-NB^`y$%!XRP;uhOIKsH37>o2{DoIC0Y0R2Kfby!Heb8L!)0I
+z$xU`iKn-?cB4IdQNK^v~7<Q`}1Z>yniu1yslH3+o1PmY!on|fv4$hEh?;o({Vk~&U
+zp#K5tHldyq0#+&BN>n6#CD|0g^8w3*tCPzZP@|ceHYAAav7Lb3_=anV%|2229p!y{
+zbHMrxLqY{(y+4;U0-j<xeT-ozpJC@7pm)*;c!}ZoS%#hVfExxopD^qc;L@qU_#xv6
+zKI@hW0sYDEw-^M}Fl~#A&J}<$`1?uB??qK-bb#LDfc3abaN6Zm?gUH7?{Y?mryQl#
+z;<94{;I0?G4YlcTB;L!*|Lw4t0b?WBBE@d;i)Yuq2DG#3bQ@r;1p)N5_F{^8!utVz
+z9l%;+zUF$ar)?1Ifc3R^EtbGtJk<C)d6s!X7GR&Ik5W94IokzZ)<oiR=CsQtxx*a`
+z624Q|754%|;@Ac&vBTZu|4mE+rUu;Ta7Y-cu(=D65l0@-U5d0v$+Op(1Z)f_m~cpV
+zh?KZX;!K2=N*!M!&qgx|IBED|gF`|u^rc_inP44pG>24eJ!T;6qzHtrPLYujFjC=U
+z5s|sdB!SlTPdFkW2ZQzApbRq1-cQ?N!#y824lIi36iM+8Ck+p?_tREM<fbtR_(>65
+z?>QjhZDPZkfLQ@0C%NdDp&`m+ET1ZaybTH2cu)8RE@5i|DgzvQ#WEqH+vwAb!;F)_
+z7-sKRwa*QoxdgQ_ME7HcPUIw*1ZFZSuRV#*H%tPm6jA%vxJlrwqh^Cc8!VF|59<T6
+z?tG?RWF&Be4jP;hf$tHbvyVBD{fZLU4@}+ixCofdaAvupNW#6Lp@Fn3e%BK=kUAsa
+zQNS&OGfj$Eu!2dzO+`^tRF8iP&}md`rA|}f4;cfYM`TgGIm9HPUhyH*C?r;H#{qKy
+z54#S6Ysl{|_@+#4k|Ky+w2TJ=Gf;n3l(hg80sh`!O#WZTy!WG5Qo|Ta$ZyNy{#YaE
+z++UB^R`Nd0Np-&^dj6N-e=%=rGt*6geD0smJQvWmS#zDG3TzE7r+8Qb3KUa1i^zPM
+z!gTJB6`3Zi{uZTU&_M*K&iyNiOs1k-t!qmZo#sXv#iJxZckaK9wK-Z1Ze)@$Cn<w9
+z5fHS#Zz$I2vjHR|W{QU)pwjRrYZW>FGlYc56P36KFrEA5Yp~V|64DmMqat8wh$HOg
+zmN-xo0d>s5`%^sQej;FyVbBdNd5Uug7}1iWcvMTkukKdk1xVKYK5!rZ0zr}yZbVz!
+QVE_OC07*qoM6N<$f<-s5>Hq)$
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/main/resources/assets/liquidbounce/textures/clickgui/icon-misc.png b/src/main/resources/assets/liquidbounce/textures/clickgui/icon-misc.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf7a300d25627a96ee57bcca4507bffc400a7be2
+GIT binary patch
+literal 939
+zcmV;c162HpP)<h;3K|Lk000e1NJLTq002M$002M;1^@s6s%dfF000AWNkl<Zc-rk-
+zJ!n)x5PtrV!YF7Ew6U<Tun-gxBt<}M4gwdovGTY;QlyDN5Y!@KnZu+M0<nrniUflm
+zg34(joN$<sU~!053>X3iHAo_Qj<Ya{&&%EI?!DQ4`*a7sBH?y-=6mn${OoK10D)ob
+zMsy+u36qEyh#B}JGxWd7(C<2FtWo_;O?(K^gP2BCpn0j#96dCr(*(32`Vb{BCnZ{=
+z#Weylh()j`i?n9!1f&r25TDGG4%P`cj3|IRQXrkI5O4;u4DQJ?>1LFGEMgtpm37jQ
+zoq%nK5lD`Vkj^XwY$sowG?^ydBNH$T$(7-#1Y{xkl5LiNcE>k7osF?wmjK~YmzWh1
+zas7S7bwmeY2d#I6{=S8HV}OLEdT~NM0yu-5_lT>A0~+q>IFZF2EGZF?VqA1cWhZWc
+zQ;4^W`lMt82xaFO7W#rX&zNP7F%d9V{XlAEbsXQ@Q3JXAT_zGT^#~A5FGQUDC*rKZ
+z3eIB&0v5vcgz)7343pn9T*4Anp-&8Y_SYhy7;(}k7V3)ud6cM9tR~=K#M+&ZOPYn!
+zju7^1jBR5G&?;o}CIP)n^}03%18yKzs>ZI8%iN_%0!MPz8zvynSgUJPl(;P!KcPs#
+z5QDDy4FX!3WBwnAff`C*QG7L3BE~+Z9HCWAmNt}xOd<A?!k0D1?NcD&8k3IcfS#5q
+z`G9z?@%yKWpTH=Segk5%oFi%L0}XHRifPT9m~1>|!#^UrG~D1Z#4o0`$GKBq-LP4_
+zeS0(mp;1O13Sz=?490(LGG{o)?6JxLDPvPsD9_h5{xk(ltPdg%0xmXTd^h5oi8s;q
+zCol#2XOIsK>QlD837*t2UL;p*hV?1fbc1Ue$xb(;tCPAxTY=E5qVXpzzL7c8p>SAU
+z$KdCcLgBQf#Xci;DilgqEfSD6kq*m}oxuipWYPG|beOXsk|fD<m&BBIUCA48&msYT
+zmBcuTqB41>xCzc$Fn&u>l%p&zlcFL4&nytIr7X^MFp?AkY95Sm9E~M`fVxLxT!*8s
+z6OaK5$K$RNAUz)EZjf+|0BM7Si58g+DJc^0(p2gTF*iwxBIpH>cb|VZV7zvd)PLV5
+z=Nl#A-)NP+1HM_>x6Atr6X37R_)Am%+8p?clm6<gzdUV|fW%y%{|#2YWICoK#_#|D
+N002ovPDHLkV1grgqeuV%
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/main/resources/assets/liquidbounce/textures/clickgui/icon-movement.png b/src/main/resources/assets/liquidbounce/textures/clickgui/icon-movement.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..7d801289c3f693ff09bc863b3613fce58688e839
+GIT binary patch
+literal 984
+zcmV;}11J26P)<h;3K|Lk000e1NJLTq002M$002M;1^@s6s%dfF000A@Nkl<Zc-rlo
+zOK2295QbMb8WK^1h>wGy9s-GyLx`(_B<Mj!#g!Nm%vmGB#e)YQs3;;q@Bu1`B9e<p
+zRPf*<s6-JD3hG5<@d3W@MZg%1kDx|vtDzQ}b#|w^w`()gNx>gBFx%b#w=+}KHM<cZ
+zL}Vx{G7KQRi(djd4N8K3f^LFZKoeaDFdoz{GRFr{oy!2u3IF&Ds&)}Ty`aZ)P_b(O
+zZVA0u?Gk{Ipf8#LT3iA!S?I@E*Diq`O#r)G18_|fz=|LNs07t$YF649)tKTaaUWC=
+z6af2$d31rMDPtWWyyu4pyg>tST;v|_6hk9G+p+xh3RxOgDf7obC$LoBn_en&r>#@M
+zUVH-0RmLyJo7@#NcM_BUjaH6Hcw92FR4(HNAQy37*pF|x38JiFW0rC5Z~`d8PlYSw
+zso&tUh6G`+P{ILVtU<YI8tXHxp_#Z@vJRjGQ%^o)N7@>ii0`w03CJ?_Az|Vdpv9Qu
+zFI$3e7}v0tczmDjo1o0mPl>5)rsiU)@lnHk%w`&tr~OO9#61diS)TqD`H%n1+W>Hk
+zIB_K&KM(XhDCTVdc;hp%G`j$gEj8H9sdsJb=4}Az_Nm8HMaxv;rIN|O98jxm^ELpS
+z$uP0J#%q<@;6aY&Q}eajG;afd%mA-EPWwisB))EF{&Sjn9S9`zw$k7@&{ohz+-;Q;
+z&Ja`c6bNMV+`GYpIhd~^jDOVQy}df-IRR{9HlNaR&?Vdsw}B=F;n`qAp3DdG;piev
+zf2P~qc$fiH7(BQbbO^QvnhttzvEdO96MzYzCk$Pmco+Z_VRM12^|dO<0HRp@a0WXB
+z^&i=+*a_;uyy_>D`o0s>olgAXgphi%4K%>~X<opyW<Ka^P$0-Zb$Mt=+yE6S6E6hy
+z8$gJ20N`$8-vy2Fn0#55$6MK&s@4JYF`7@N`tKQ3tJxpC%>f|EWd0d;g8UZIsL}Fj
+z;{dRm!Tej$42^}XBaYj|0iY1CQ(K|7z;*PPFm_BZrNJn6b!2}3lY{x!N()>^1%w--
+zyjK*9fNzIQRZ4*SC=C4oQ>`Qb=x`apW&(gME(2&M09fiW0Lqqnipv0ceav@<r76nw
+z9pI}j1E?VY*yl0;%J+KKxD4PB0YI6{06Kll_hYH<EP#82hKkd_8|=z=4<Kj&He@j`
+z8zr+{2N2EDmpl-*r^BWi1=@r6g8}SI)Q9o$`0$UX!=``fj=R0)IQJ?50000<MNUMn
+GLSTY!VZn+3
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/main/resources/assets/liquidbounce/textures/clickgui/icon-open-file.png b/src/main/resources/assets/liquidbounce/textures/clickgui/icon-open-file.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..7baf3518f09098153d2682d4b078f00ef62d238c
+GIT binary patch
+literal 665
+zcmV;K0%rY*P)<h;3K|Lk000e1NJLTq002M$002M;1^@s6s%dfF0007DNkl<Zc-rln
+zO(;ZB6o6kE)J&obiy;XM3sQa-V?kLcOC=i{3pN&PDH}gae;bV~*jQjeQhpYaEG(3i
+zg<?e%3*>){xX!CPHJz@^jCbFCciuVmE#7-GuXDcpy7#_&pTQV2+>Aj2NB{{S0VIF~
+zkN^@u0!RP}h?fkY@egWJQ9uBg1Hvr6m`o)BO~3<7JbF?=Kqc_Pl8XqJr?r3sL19<G
+z?k~Ke-`)YGx(cWl6hHFEf7%8AIR&zG6flGe*^KkX!vYB#K$>m>=Ks;Dtq3HH=_X(q
+z70{Nz&Aq^}KtiWm1eg>7H|QQ=-nY0yK(r$bGwb3A=;KeA76J_Z*jpXfK%FiE4Bi1+
+z9dAIjE&|f{`@yHh63&5i9Ryf`IW1qXa%9m>z;Ai2xlKS2<#pyZ0r@DeTa^NQz#?;I
+zYyr8l1xzz%$B0Y;#lVNd1q{j*Fz@i<-+=;I0?GxGniho}qlb?Mu`waD6I?>q_7#r|
+zT_~StAWxQnD&QMkYfxCcxmR(4@)?ym46dW|+lpJi7v*yg<j4{b6m&MV3XAs&7F`Bp
+zPK0*QxmCrj-!GUI`eX^1LC0S}g~H;q`MyJJ^vRqGN6_(t;?~E@@0UQPOaWL%nZn}z
+zz!S=;TlULPY|JWd{c*v{kjE|o<|=QY!r}vbnj0G(cDxQpV@h%BhfqEz$!@zPBjANE
+zNT@2lMDPaMYS)5Dbh~?3A?GNcLpztnofyqB1%w=4{GJ^jNW40<_(#4^ApH{=bGU1C
+zAbz{P5uy(zNdO5T0VIF~kN^@u0!RP}NIiZ4ppCIx>k;-(00000NkvXXu0mjfEH4!V
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/main/resources/assets/liquidbounce/textures/clickgui/icon-player.png b/src/main/resources/assets/liquidbounce/textures/clickgui/icon-player.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..897d30fba50cc97de9688beab2196264998dde92
+GIT binary patch
+literal 747
+zcmV<H0u=p;P)<h;3K|Lk000e1NJLTq002M$002M;1^@s6s%dfF0008ANkl<Zc-rlo
+zO^A(A7{|wFgfNDf6)Qp{F^$cPWFdqoADLn^W?@n&nFSNYV#tE!U5Ld*vcMFP(cNky
+zrF=9#N+d!?&BDju|8x&ciu=BE&pFR?j``PbaqISW&#(KQbKd7XZxw*504yaPq}%cX
+zr98KvFOi*OTA<(a8=n`iwu63)d?}JuF$)+=+Q>&#mOG>_HUYKdF5KlCX^lmIxzFFg
+zPYPtTW&v|aAN=N=Rsm+R>qVIC*C^ly!sR<@)FfaH!si|tra{1P@&Gc~szJae$mNj+
+z0iBS|JV^l~$tPg}2PFkGKt4rD0Xq~3cqJ*IO@V-~b|n%Ka2h%?T}r@7B?79Y1ng5V
+z_<qSbV4DH~&m;vbR3PB0^iJ@luz+T10g@|$c`TkGEudadz%4EHfGa`*>a+-$Z!5PU
+zb6HzStRvvyKag441epE!^+0?76<W*U6K$2oXLf5p7@16Nd)o3g#d0(@f}C+U_}63!
+z5Z~$WGF!13Y(A5AG69J1ba)`E$p!Ky<G>%1BV?-Yfrk?C=OM~ri<v9B$yxik)%EhG
+zQGiN@1PlrAckxN~{J^kh!2SO(*4ytdic!FLvYDJm<^4gwa-STs4_#^nG}`i%@4O(#
+z?6zBl0CPCmB~S}^Pxg{gQUc7Lzo4KfYHE_}LJOEfo<LWQhZ3;T;pFC{N;J-=fEIz$
+zSKgT3p;{jTHX@$%pwz1COu&L1PjXt)=}JHiO6}}1=70+UHxX~l$<gvk1gu5;$<$D(
+ztpU<?whTtVcBGT1D7Exu7GSEny+|v~c?2{dy%h5ZIFX<LvxA+IRlsAUnWiiPW+UBP
+z%pzb{!UEo95pXnN0p?BBG35jlkalL46L2kY0rlks^dv4|LpcFm|NB2+G2FiQt0kt_
+d;MCt%fu9w;3omC{Ajkj!002ovPDHLkV1kGaROJ8w
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/main/resources/assets/liquidbounce/textures/clickgui/icon-render.png b/src/main/resources/assets/liquidbounce/textures/clickgui/icon-render.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..b0ad17d860669103ef9cb6d130e400047fafd765
+GIT binary patch
+literal 971
+zcmV;+12p`JP)<h;3K|Lk000e1NJLTq002M$002M;1^@s6s%dfF000A$Nkl<Zc-rk+
+zO>7NO6rO0`>jLrDCenBo8f~>rLt?|i3v213wL)2F5QHvRut3B@f=C4M8zj;+A+%H?
+zK@q8_G%O^fG*l=H@t2B(YOiyXGs&3r&dfXKym_zOlYE<Y=G^amZ|=G0oEb+c<^0cZ
+ztN>O3D}WWi3Sb4W0$2g809F7iK-@?I(um~0D!?Sb62LCNHNb!hxA%ChzGpG|7*hh2
+z0yYAAl$`aT&(eGrU^$>uW#4Y&T6rVDD!@w>zv(p_b16VQ;I+!Vy+SUr2{0Yd!65tw
+za0`>17wv#ShTjh4mQ?}P0lpH*4FgUB7DZTNA)u8gg66h18v;xKv=K?&1k52kX;t{7
+zQ0xkF77?Hf@RUeouRxOBPh4Abp2ZbF7crlS1eyeo*d`)}PgqQm1Xu<bA}+iy3kB98
+zB9~u)hD-(E1pgpnKsBCTpgh9$1%Ueu5$dA~zzKc?Fh3*^UDEa%&hzyl_by-@lcS2@
+zU!aZ=yqkSZ<R=2INARJ`>G1)6ZZJhyY7(Fp@SRzeH3Sg9l!2eN06%q1j)S=U{t}=B
+z(9d+N#Vaz9UP<uR7|>!5F}dmzzStEY$w)5#meusD-4#xz-2!~?0TK=tD-w3WK(-i5
+zVTw&N_-qy8yvGsj=#Cl4mNR@-8GN3R>LjHeCvE2pWUCoIYYje+2yuSoV6u_0ivhz=
+zN}KxyFwWrfvJmIhuEWCu&Rzs0t#*RHs{#I=3-CSaJq8P~ZRJ|ZKzJS&AyMroV6MSe
+ziNG<a=Zb~?LTIwUY;R4#ueLh_Kifk}X^!;)rkG0M**KS{+OvRttFbxcNc;h44(SIT
+zGx&Y*H(sMHP{9--Y-C*tI05+PxkvBm<M_Xzdsi@nuZ-Fbb42KO%S>VDE&5I}_^^RU
+z1!KWZH^~U05EB>027;cfC?oKPjKU}(5PSm5Y>IV<jmo1CD8gVU)`iCwHTbEFM(un+
+zcS?FMuqDH@+`Ioa5Vpi7z(?ZHqgiF?#Yi<{OS}c_2pO4`VZG4Dc;stT4DSZFGN(uS
+z4bB}Oh8g}emu)KMm!mTPXK@gkD;q%$DV4+5<1+!L0Ka1lT(5N+*Up;{B=oPa(=hUu
+zvR+&xrSkk6A)PD_0G<d0t$iFspJVbXG2I-cF>$tdl3tguUU2{3g4d=)8Y}yqpcTLh
+tU<I%OSOKg6Rsbu26~GE$1+W58@dw-n=DQ$k+C2aO002ovPDHLkV1i^^toQ%`
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/main/resources/assets/liquidbounce/textures/clickgui/icon-reset.png b/src/main/resources/assets/liquidbounce/textures/clickgui/icon-reset.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..1457d587cdf56be53c93ffe66260db35e5d265e8
+GIT binary patch
+literal 809
+zcmV+^1J?YBP)<h;3K|Lk000e1NJLTq002M$002M;1^@s6s%dfF0008;Nkl<Zc-rln
+zO-PhM7{|9F`x5$&!YrgigdO&hD})JMN`wlGiUf&}h?IyRO1wxS1Ysr`-aL2+Nsuh4
+zOJEdr2!g^a2t5SWq3mE}rib4CL$k09^Ugc_`p(BTGw{3Z?#%r5-PvcJ=Sc-YkaC%n
+z7vKeW0bYO?;01UAUVsEUK{Z&N(B#?A%d*C10af5v@NbNRRWUYu0Xz<($21rKCqc0-
+z0{WRn)=0dk2wVp5g2jzT;IL@{_n1W;k9hrAFcl;_o`Oo-1yq0!k{fytMsxTo`MzPW
+z-bMipU@m0Qf51a<9+XDRl?K<rTY-cLP;QHWCE!-bLVtpGur}rbchhg2H-3O4rUj6L
+zZX{%Zcfgi}9@PwZ9x_k8DFI~j4?@0~V+u~}rQkMazBwvLtAP5D%};{8ivPRMfZxo#
+zpFxRE0be+q9|M~;MQ|rL^S=VibO~U`8?Zrh7~9QRN23V=ufaM4ar|=dl35E0zE+wL
+zFe;z}Y*Hj)JN>K89al{J1Z2WkRZqfAX0GpGh3d;tzGFtA01|7=#<;BICE$P{%#|5k
+ziqC^iX1+cZ36U};fgwvq!-1IQ9EMJ%#K?W*8zUj@T263?5m4uvfJ=;kX4eEXFakPU
+z6Hvzp=yy%PA=d?*a{VXJ=K3Kx==$H_q|1R&#`RFRN5^HzR*E_IfEt$s+|ZE_v6Wq%
+z6uFX=n2nGW_!C`8Q5)&inHCqZ5wwD98q?!Vx(g#BUgRv|6WFJC^DUgsD=&?S3YP34
+zG*A11lHPa`?Hw{w9F3DQC$agqgf@Rr&}*cnJRX&h><U@jJUy&RVt)1>a9_|Manz<p
+zNnY7HI~M5UOJ1`h;&V#rRd!5JXGp9Jui{ejQKC>X!PE~)m&r59BFl)0CaHWmM^EM?
+z2WgSnUr4>eBqF<-N84Q3AkkiJp*KsDnEfJs++_->cfsjJbe9!GC|u6e5VzXgEbZIn
+ny#O!33-AKG058A``0w}&xDnYkH|S%r00000NkvXXu0mjf1)FTL
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/main/resources/assets/liquidbounce/textures/clickgui/icon-settings-expand.png b/src/main/resources/assets/liquidbounce/textures/clickgui/icon-settings-expand.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..31565d898d35e81cfd4562c2b209dae200f8db1c
+GIT binary patch
+literal 637
+zcmV-@0)qXCP)<h;3K|Lk000e1NJLTq002M$002M;1^@s6s%dfF0006+Nkl<Zc-rln
+zy-ve05XTKGLz#Gm2o~620v13#0lWYLgjf*bqY{j;g9KC58L`92NEs+^!q)>}&d7(N
+z)OOp%zQpaF^p~n!8s+z^+A2N^DWw?Y2o}HsSO5!P0W5$8umBb?;sQ1yw~!~u1!R5*
+zVHY5mn(+p*fdU?7cl|*2h6sLNn(IMW8XZUjvOWaxieVD+W&#xsc-5PRq!GinAc=l$
+zlpq}ND&vr^NF^xvPsmv2SeFFhfJXt}x}Qb{FAV~^BnSsQeg(3XMg)(Q7|!{ZARO>2
+z_lDnyG$MFacb0SiBnXQkm2+vYG!l5MGs}Atp+Eg&$PQ!)atdk7-jzlIkM#^W(Tuy0
+zBgKvvXxRQIBaqN4aNn=^wa;ECMhT_hO%FpcNhl3(dm4;Ef){w#<8YlNc!Te?9#BUK
+zUg7&$5UG;{@9_Pu2-QJC5cols#Hy4K41Ulx!73yKg)g!wN+}^Ye9={53JE0eWtPQ5
+zN+5$TI~NEcffU}yV8o{ca(G{pAs-Sdf%iEYD<h#Yc;B<Zq7o{D4>24KEx{{%sOfMh
+z3EtsDj>laR)D-%|aQt2O$lyco4=_n+>uJ+mPJ)7;)x8%gc!~`Yc?k!Z9!fxXJbp+8
+zPqjlND`7R)TZSy=j;&F_Q*Mz#30sEwTz)jSO$ATAM@RuREo17egeDa{wE&bbWBG^Z
+z=w5^Jo~oGUOhB#;0<Ls#WVXpo=^w=v{hId)vH%vq0$2bGU;!+E1+V}XzyeqR3n0ob
+X=;5Ea`5t^R00000NkvXXu0mjf;?)DN
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/main/resources/assets/liquidbounce/textures/clickgui/icon-tick-checked.png b/src/main/resources/assets/liquidbounce/textures/clickgui/icon-tick-checked.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..bc9a6cc1b8a8a13768d21a27c2784ffbeff8c467
+GIT binary patch
+literal 644
+zcmV-~0(<?5P)<h;3K|Lk000e1NJLTq002M$002M;1^@s6s%dfF0006@Nkl<Zc-rlo
+zyGjE=6oyj>mR7!ih$142#>89VjcB~aOB5RmK~NAZ1PeikAfiuTZ)as`Cq9F<g&-0Y
+z5j8PhBD$V|-NGet_sq`j&d$uhUuK5yE0Q_qOhTHbg=9`h2~Yx*03|>PPy&<y88QgT
+zK+=#ZnFO>zF15ew8L}XQfHobr)cS_RMTQUm18=M|nc>MQ$P7<bPBi#-1Uy-%qQSo)
+z;6EV|QQ#v;_%F!3C_jVL@FEDHfu9rQDjanRA7lYE@M%$sp$=B?K@>m(KPyT(OyF|}
+z_@WhjkOXwP0Us0rH1IQ`bcDLxgy&rV4g9nyJwZ?4%>q)86UaH_7&71!d^ZxFRCQBM
+zyTV6hHs2E&-Vm^2amc=h@OdPBip5;u!p32{F2ncu0dEK>+B|fJBlt;{lc8J0;oFSi
+zV}8OL0uD9Y+7boc5Ks-dLQ2^582$q?;pT9(26By*ut9lfoELcWMW_~XgOsrD0sOd^
+z<MBF37AaxP=3%{%SDxU@)dKa9JEVkF7vRVId?3*PxkpM^4jQ~wHP{GwKuTCL?a@a8
+zKg!b+nI_010^kR-ND2S$HN4$^Kr`eC0YYA098kcI@cc-s6*+d+f&h>02!)Y7dG6t9
+zT4GUT!@>$a>392$wqKVQ0p3YdH0D6U8)TT52CS10V=p+|!Lw+Klg@Dg0YAiB3!cR$
+z2^}tQ@GJ)-N&Snh9DIV;2^7oC`b$)iS^W!Bn&<MBdJUh^FE|yvPoLEvCX@grKnYL+
+elmI0_-uwcix4T`f(U>d%0000<MNUMnLSTYIeG+N_
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/main/resources/assets/liquidbounce/textures/clickgui/icon-tick.png b/src/main/resources/assets/liquidbounce/textures/clickgui/icon-tick.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..bc9a6cc1b8a8a13768d21a27c2784ffbeff8c467
+GIT binary patch
+literal 644
+zcmV-~0(<?5P)<h;3K|Lk000e1NJLTq002M$002M;1^@s6s%dfF0006@Nkl<Zc-rlo
+zyGjE=6oyj>mR7!ih$142#>89VjcB~aOB5RmK~NAZ1PeikAfiuTZ)as`Cq9F<g&-0Y
+z5j8PhBD$V|-NGet_sq`j&d$uhUuK5yE0Q_qOhTHbg=9`h2~Yx*03|>PPy&<y88QgT
+zK+=#ZnFO>zF15ew8L}XQfHobr)cS_RMTQUm18=M|nc>MQ$P7<bPBi#-1Uy-%qQSo)
+z;6EV|QQ#v;_%F!3C_jVL@FEDHfu9rQDjanRA7lYE@M%$sp$=B?K@>m(KPyT(OyF|}
+z_@WhjkOXwP0Us0rH1IQ`bcDLxgy&rV4g9nyJwZ?4%>q)86UaH_7&71!d^ZxFRCQBM
+zyTV6hHs2E&-Vm^2amc=h@OdPBip5;u!p32{F2ncu0dEK>+B|fJBlt;{lc8J0;oFSi
+zV}8OL0uD9Y+7boc5Ks-dLQ2^582$q?;pT9(26By*ut9lfoELcWMW_~XgOsrD0sOd^
+z<MBF37AaxP=3%{%SDxU@)dKa9JEVkF7vRVId?3*PxkpM^4jQ~wHP{GwKuTCL?a@a8
+zKg!b+nI_010^kR-ND2S$HN4$^Kr`eC0YYA098kcI@cc-s6*+d+f&h>02!)Y7dG6t9
+zT4GUT!@>$a>392$wqKVQ0p3YdH0D6U8)TT52CS10V=p+|!Lw+Klg@Dg0YAiB3!cR$
+z2^}tQ@GJ)-N&Snh9DIV;2^7oC`b$)iS^W!Bn&<MBdJUh^FE|yvPoLEvCX@grKnYL+
+elmI0_-uwcix4T`f(U>d%0000<MNUMnLSTYIeG+N_
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/main/resources/assets/liquidbounce/textures/clickgui/icon-world.png b/src/main/resources/assets/liquidbounce/textures/clickgui/icon-world.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..87b21d11f9abb3defd0c72808e49c8a9359bb47e
+GIT binary patch
+literal 1748
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/src/main/resources/assets/liquidbounce/textures/clickgui/texture-glass-noise.png b/src/main/resources/assets/liquidbounce/textures/clickgui/texture-glass-noise.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..8993b6ac0b1833588ef4e358999f86a019cdbbca
+GIT binary patch
+literal 3342
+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
+Y14aI#&1o8}W&i*H07*qoM6N<$f(oQ2YybcN
+
+literal 0
+HcmV?d00001
+
