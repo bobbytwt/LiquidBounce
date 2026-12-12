@@ -1,0 +1,58 @@
+name: Android build
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Apply Android patch
+        run: |
+          git config user.email "ci@example.com"
+          git config user.name "ci"
+          git apply --3way android.patch
+
+      - name: Setting up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Setting up JDK
+        uses: actions/setup-java@v6
+        with:
+          distribution: 'temurin'
+          java-version: 25
+
+      - name: Grant permissions to src-theme
+        run: sudo chmod -R 777 src-theme
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Update API dump
+        env:
+          CI: true
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./gradlew updateKotlinAbi -x test -x detekt
+
+      - name: Build
+        env:
+          CI: true
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: ./gradlew build -x test -x detekt
+
+      - name: Upload jar
+        uses: actions/upload-artifact@v7
+        with:
+          name: liquidbounce-android
+          path: build/libs/*.jar
+
+      
